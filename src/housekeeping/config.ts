@@ -11,8 +11,15 @@ import { isValidCron } from '../scheduler/cron-utils.js';
  * - codex-exec-sessions: Codex rollout files written by `codex exec` (image-gen), never by the TUI
  */
 export type RuleKind = 'files' | 'extracted-zip' | 'codex-exec-sessions';
-/** archive = copy to archiveRoot, verify SHA-1, then delete local; trash = move to ~/.Trash */
+/** archive = copy to archiveRoot, verify SHA-1, then delete local; trash = move to our recycle bin (~/.luckagent/housekeeping/回收站) */
 export type RuleAction = 'archive' | 'trash';
+/**
+ * always = every run processes everything that matches;
+ * pressure = only when the rule's disk is fuller than pressure.startUsedPct, oldest first,
+ * until it is back down to pressure.stopUsedPct. Archive rules only — trash frees nothing
+ * until the recycle bin batch is purged.
+ */
+export type RuleTrigger = 'always' | 'pressure';
 
 export interface HousekeepingRule {
   id: string;
@@ -28,6 +35,7 @@ export interface HousekeepingRule {
   /** Only files at least this big (MB). 0 = any size. */
   minSizeMB: number;
   action: RuleAction;
+  trigger: RuleTrigger;
   /**
    * Never archive the newest file of a series — same folder, same name once the
    * digits are ignored (`_arc_master_0831_1108.pkl` ~ `_arc_master_0831_1101.pkl`).
@@ -55,8 +63,27 @@ export interface AlertConfig {
   minFreeGB: number;
 }
 
+/** Disk-usage watermarks (percent of the volume in use) for `pressure` rules. */
+export interface PressureConfig {
+  startUsedPct: number;
+  stopUsedPct: number;
+}
+
+/** What `trash` rules put in the recycle bin is deleted for good after this long. */
+export interface TrashConfig {
+  /**
+   * A batch moved to the recycle bin on day D is deleted by the first full run on or
+   * after day D + keepDays (so with 7, today's run empties last week's same day).
+   * 0 = never; the batches stay until deleted by hand.
+   */
+  keepDays: number;
+}
+
 export interface HousekeepingConfig {
+  /** enabled is the master switch for every automatic run: cron and pressure-triggered. */
   schedule: { enabled: boolean; cron: string };
+  pressure: PressureConfig;
+  trash: TrashConfig;
   /** Where `archive` rules copy to, e.g. /Volumes/NAS/luckagent-archive. Empty = archive rules are skipped. */
   archiveRoot: string;
   rules: HousekeepingRule[];
@@ -69,6 +96,15 @@ export function defaultAlert(): AlertConfig {
 
 export const RULE_KINDS: RuleKind[] = ['files', 'extracted-zip', 'codex-exec-sessions'];
 export const RULE_ACTIONS: RuleAction[] = ['archive', 'trash'];
+export const RULE_TRIGGERS: RuleTrigger[] = ['always', 'pressure'];
+
+export function defaultPressure(): PressureConfig {
+  return { startUsedPct: 70, stopUsedPct: 60 };
+}
+
+export function defaultTrash(): TrashConfig {
+  return { keepDays: 7 };
+}
 const FONT_GLOBS = ['**/*.{ttf,otf,ttc}'];
 /** Bulky, regenerable-or-superseded file types in work/: images, documents, audio/video. */
 const WORK_MEDIA_EXTS = [
@@ -86,12 +122,14 @@ function configPath(): string {
   return path.join(housekeepingDir(), 'config.json');
 }
 
-/** The four presets agreed for the first version; schedule starts OFF so an upgrade never deletes on its own. */
+/** Default presets; schedule starts OFF so an upgrade never deletes on its own. */
 export function defaultConfig(): HousekeepingConfig {
   const projects = projectsRoot();
   return {
     schedule: { enabled: false, cron: '0 3 * * *' },
     archiveRoot: '',
+    pressure: defaultPressure(),
+    trash: defaultTrash(),
     alert: defaultAlert(),
     rules: [
       {
@@ -105,6 +143,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 7,
         minSizeMB: 0,
         action: 'archive',
+        trigger: 'pressure',
         keepLatestPerSeries: true,
       },
       {
@@ -118,6 +157,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 30,
         minSizeMB: 1,
         action: 'archive',
+        trigger: 'pressure',
       },
       {
         // 和 inputs / outputs 同一套条件；只挑大文件类型，脚本、字体、配置、表格等一律不碰
@@ -132,6 +172,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 60,
         minSizeMB: 1,
         action: 'archive',
+        trigger: 'pressure',
       },
       {
         id: 'extracted-zip',
@@ -144,19 +185,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 3,
         minSizeMB: 0,
         action: 'trash',
-      },
-      {
-        id: 'codex-exec',
-        name: 'Codex 生图会话',
-        enabled: true,
-        kind: 'codex-exec-sessions',
-        root: '~/.codex/sessions',
-        include: ['**/*.jsonl'],
-        exclude: [],
-        // image-gen 已用 --ephemeral，这里只是兜底；留一周给手动 `codex exec resume`
-        minAgeDays: 7,
-        minSizeMB: 0,
-        action: 'trash',
+        trigger: 'always',
       },
     ],
   };
@@ -213,6 +242,16 @@ export function validateConfig(
   if (archiveRoot && !/^(\/|~\/)/.test(archiveRoot)) {
     return { ok: false, error: '归档目录必须是绝对路径' };
   }
+  if (archiveRoot) {
+    // Files are archived to <archiveRoot>/<path relative to ~>. With the home
+    // dir itself as the root that destination IS the source file: it would
+    // "match" its own copy and the original would be deleted.
+    const home = os.homedir();
+    const ar = path.resolve(expandUserPath(archiveRoot));
+    if (ar === home || home.startsWith(ar + path.sep) || ar === path.parse(ar).root) {
+      return { ok: false, error: '归档目录不能是家目录本身或它的上级目录，请选一个单独的文件夹（比如外置硬盘上的目录）' };
+    }
+  }
   if (!Array.isArray(o.rules)) return { ok: false, error: 'rules 必须是数组' };
   const ids = new Set<string>();
   const rules: HousekeepingRule[] = [];
@@ -236,6 +275,9 @@ export function validateConfig(
     if (!Number.isFinite(minAgeDays) || minAgeDays < 1) return { ok: false, error: `「${name}」最少要 1 天没改过` };
     const minSizeMB = Number(r.minSizeMB ?? 0);
     if (!Number.isFinite(minSizeMB) || minSizeMB < 0) return { ok: false, error: `「${name}」最小体积无效` };
+    // Missing = an older config: archive rules move to pressure mode, which only ever archives less.
+    const trigger: RuleTrigger = RULE_TRIGGERS.includes(r.trigger as RuleTrigger) ? (r.trigger as RuleTrigger) : action === 'archive' ? 'pressure' : 'always';
+    if (trigger === 'pressure' && action !== 'archive') return { ok: false, error: `「${name}」移到回收站要等保留期满才腾出空间，只能设为每次都执行` };
     let id = typeof r.id === 'string' && /^[\w-]{1,64}$/.test(r.id) ? r.id : randomUUID().slice(0, 8);
     while (ids.has(id)) id = randomUUID().slice(0, 8);
     ids.add(id);
@@ -250,6 +292,7 @@ export function validateConfig(
       minAgeDays,
       minSizeMB,
       action,
+      trigger,
       keepLatestPerSeries: r.keepLatestPerSeries === true,
     });
   }
@@ -275,5 +318,22 @@ export function validateConfig(
   if (alert.enabled && (!alert.bot || !recipients.length)) {
     return { ok: false, error: '开启提醒需要选择发送的机器人，并至少选一个接收人或群' };
   }
-  return { ok: true, config: { schedule: { enabled: sched.enabled === true, cron }, archiveRoot, rules, alert } };
+  const pr = (o.pressure ?? {}) as Record<string, unknown>;
+  const pressure: PressureConfig = {
+    startUsedPct: pr.startUsedPct == null ? defaultPressure().startUsedPct : Number(pr.startUsedPct),
+    stopUsedPct: pr.stopUsedPct == null ? defaultPressure().stopUsedPct : Number(pr.stopUsedPct),
+  };
+  if (!Number.isFinite(pressure.startUsedPct) || pressure.startUsedPct < 50 || pressure.startUsedPct > 98) {
+    return { ok: false, error: '开始归档的磁盘用量要在 50% 到 98% 之间' };
+  }
+  if (!Number.isFinite(pressure.stopUsedPct) || pressure.stopUsedPct < 10 || pressure.stopUsedPct > pressure.startUsedPct - 5) {
+    return { ok: false, error: '停止归档的用量要在 10% 以上，并且比开始线至少低 5 个百分点' };
+  }
+  // Missing = an older config: on, at the default.
+  const tr = (o.trash ?? {}) as Record<string, unknown>;
+  const trash: TrashConfig = { keepDays: tr.keepDays == null ? defaultTrash().keepDays : Number(tr.keepDays) };
+  if (!Number.isInteger(trash.keepDays) || trash.keepDays < 0 || trash.keepDays > 365) {
+    return { ok: false, error: '回收站保留天数要是 0 到 365 的整数（0 = 不自动删除）' };
+  }
+  return { ok: true, config: { schedule: { enabled: sched.enabled === true, cron }, archiveRoot, pressure, trash, rules, alert } };
 }

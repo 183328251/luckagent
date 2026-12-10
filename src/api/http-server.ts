@@ -1,6 +1,7 @@
 import * as http from 'node:http';
 import { createAdminRuntimeState } from './admin-runtime-state.js';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import type { Logger } from '../utils/logger.js';
 import { loadAppConfig } from '../config.js';
@@ -12,7 +13,8 @@ import type { PeerManager } from './peer-manager.js';
 
 import { AsyncTaskStore } from './async-task-store.js';
 import { timingSafeStrEqual } from '../utils/timing-safe.js';
-import { rateLimiterFromEnv, resolveClientIp } from './request-rate-limiter.js';
+import { setCrossCaller, verifyBearerViaLuckagentCore } from './cross-caller.js';
+import { authLockoutKey, rateLimiterFromEnv, resolveClientIp } from './request-rate-limiter.js';
 import { IntentRouter } from './intent-router.js';
 import { CircuitBreaker } from './circuit-breaker.js';
 import { BudgetManager } from './budget-manager.js';
@@ -60,8 +62,6 @@ const startTime = Date.now();
 // Expose start time for metrics route
 (globalThis as any).__luckagent_start_time = startTime;
 
-const WHOAMI_VERIFY_TIMEOUT_MS = 5_000;
-
 /**
  * Routes that accept the dual-auth gate: local secret OR a Bearer that
  * luckagent-core `/api/whoami` validates. Covers the cross-bridge RPC entry
@@ -79,40 +79,42 @@ export function isCrossVerifyRoute(method: string, url: string): boolean {
   return false;
 }
 
-function luckagentCoreBaseUrl(): string | undefined {
-  const candidates = [process.env.LUCKAGENT_CORE_AGENT_BUS_URL, process.env.LUCKAGENT_CORE_URL];
-  for (const raw of candidates) {
-    const trimmed = raw?.trim();
-    if (trimmed) return trimmed.replace(/\/+$/, '');
-  }
-  return undefined;
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function isLoopbackHostname(host: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(host.toLowerCase());
 }
 
 /**
- * Verify a Bearer header against luckagent-core `GET /api/whoami`. Returns true
- * only on HTTP 200. Fails closed on any error (network, non-200, timeout).
+ * Only consulted when API_SECRET is empty (loopback-only, unauthenticated).
+ * Returns why a request looks like it came from another site, or null.
+ * - Host must be loopback: a rebinding domain (evil.test → 127.0.0.1) fails.
+ * - A browser Origin must be loopback too.
+ * - Writes must be JSON: text/plain / form bodies are the "simple" requests a
+ *   page can fire without a preflight; JSON forces one, which we never answer.
+ * CLI and bot callers (curl, fetch from Node) send no Origin and set JSON.
  */
-async function verifyBearerViaLuckagentCore(
-  authHeader: string,
-  logger: Logger,
-): Promise<boolean> {
-  const base = luckagentCoreBaseUrl();
-  if (!base) {
-    logger.warn(
-      'cross-bridge talk attempted but LUCKAGENT_CORE_AGENT_BUS_URL/LUCKAGENT_CORE_URL is unset — cannot verify',
-    );
-    return false;
+export function unauthenticatedBrowserRisk(req: http.IncomingMessage): string | null {
+  const hostHeader = req.headers.host ?? '';
+  let hostname: string;
+  try { hostname = new URL(`http://${hostHeader}`).hostname; } catch { return 'bad_host'; }
+  if (hostHeader && !isLoopbackHostname(hostname)) return 'non_loopback_host';
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin !== 'null') {
+    let originHost: string;
+    try { originHost = new URL(origin).hostname; } catch { return 'bad_origin'; }
+    if (!isLoopbackHostname(originHost)) return 'cross_origin';
+  } else if (origin === 'null') {
+    return 'opaque_origin';
   }
-  try {
-    const resp = await fetch(`${base}/api/whoami`, {
-      headers: { Authorization: authHeader },
-      signal: AbortSignal.timeout(WHOAMI_VERIFY_TIMEOUT_MS),
-    });
-    return resp.ok;
-  } catch (err: any) {
-    logger.warn({ err: err?.message }, 'whoami verification failed');
-    return false;
+  const method = (req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+    const len = Number(req.headers['content-length'] ?? 0);
+    const hasBody = len > 0 || req.headers['transfer-encoding'] !== undefined;
+    if (hasBody && !ct.startsWith('application/json')) return 'non_json_body';
   }
+  return null;
 }
 
 export function startApiServer(options: ApiServerOptions): http.Server {
@@ -175,17 +177,12 @@ export function startApiServer(options: ApiServerOptions): http.Server {
 
   if (peerManager) {
     peerManager.setRelayHandler(async (message) => {
-      const parsedContent = parseRelayContent(message.content);
-      const botName = typeof parsedContent?.botName === 'string' && parsedContent.botName
-        ? parsedContent.botName
-        : message.targetBot;
-      const prompt = typeof parsedContent?.prompt === 'string' && parsedContent.prompt
-        ? parsedContent.prompt
-        : (typeof parsedContent?.content === 'string' && parsedContent.content ? parsedContent.content : message.content);
-      const chatId = typeof parsedContent?.chatId === 'string' && parsedContent.chatId
-        ? parsedContent.chatId
-        : (message.chatId || `agent-inbox-${botName}`);
-      const sendCards = typeof parsedContent?.sendCards === 'boolean' ? parsedContent.sendCards : true;
+      const target = resolveRelayTarget(message);
+      if (!target) {
+        logger.warn({ messageId: message.id, targetBot: message.targetBot, fromBot: message.fromBot, fromOwner: message.fromOwner }, 'relay inbox message names a different bot than its target — dropped');
+        return;
+      }
+      const { botName, prompt, chatId, sendCards } = target;
       const bot = registry.get(botName);
       if (!bot) {
         logger.warn({ messageId: message.id, botName, targetBot: message.targetBot }, 'relay inbox target bot not found locally');
@@ -241,13 +238,26 @@ export function startApiServer(options: ApiServerOptions): http.Server {
       }
     }
 
+    // No secret = no auth gate, so the only thing between a web page the user
+    // happens to open and /api/talk is the browser. Refuse what a browser can
+    // send cross-site without a CORS preflight, and DNS-rebinding hosts.
+    if (!secret && !isHealthProbe) {
+      const reason = unauthenticatedBrowserRisk(req);
+      if (reason) {
+        logger.warn({ method, url, reason }, 'API: refused a cross-site request (API_SECRET is empty)');
+        jsonResponse(res, 403, { error: 'Forbidden', reason });
+        return;
+      }
+    }
+
     // Auth check.
     //
     // /api/talk and /api/tasks routes accept dual auth: the local secret
     // (luckagent CLI shortcut, local cross-bot dispatch) OR any Bearer that
     // luckagent-core `GET /api/whoami` validates (cross-bridge peer calls,
-    // `luckagent talk` from any user with a luckagent-core token). Every other
-    // API stays single-secret.
+    // `luckagent talk` from any user with a luckagent-core token). A core
+    // Bearer only proves *who* is calling — the talk route then limits it to
+    // bots core lists for that caller. Every other API stays single-secret.
     // GET /api/health is exempt: it returns only minimal liveness info (see
     // handler below) so probes/load-balancers can hit it without a secret.
     // /admin/* static assets (NOT /admin/api/*) are exempt: they are just the
@@ -256,6 +266,15 @@ export function startApiServer(options: ApiServerOptions): http.Server {
     const isAdminStatic = url === '/' || url === '/admin' || (url.startsWith('/admin/') && !url.startsWith('/admin/api/'));
     if (secret && !isPublicHealth && !isAdminStatic) {
       const auth = req.headers.authorization;
+      const lockKey = authLockoutKey(req.socket.remoteAddress, req.headers['x-forwarded-for'], auth);
+      if (lockKey !== clientIp) {
+        const locked = rateLimiter.lockout(lockKey);
+        if (locked) {
+          res.setHeader('Retry-After', String(locked.retryAfterSec));
+          jsonResponse(res, locked.status, { error: 'Too Many Requests', reason: locked.reason });
+          return;
+        }
+      }
       const bearer = typeof auth === 'string' && /^Bearer\s+/i.test(auth)
         ? auth.replace(/^Bearer\s+/i, '')
         : undefined;
@@ -267,7 +286,7 @@ export function startApiServer(options: ApiServerOptions): http.Server {
       const rejectUnauthorized = () => {
         // Count this as a failed auth attempt; trips the per-IP lockout once the
         // threshold is crossed. The next request from this IP will see 429.
-        rateLimiter.recordAuthFailure(clientIp);
+        rateLimiter.recordAuthFailure(lockKey);
         jsonResponse(res, 401, { error: 'Unauthorized' });
       };
 
@@ -277,15 +296,18 @@ export function startApiServer(options: ApiServerOptions): http.Server {
           rejectUnauthorized();
           return;
         }
-        const verified = await verifyBearerViaLuckagentCore(auth!, logger);
-        if (!verified) {
+        const caller = await verifyBearerViaLuckagentCore(auth!, logger);
+        if (!caller) {
           rejectUnauthorized();
           return;
         }
+        // Not the local secret: routes must scope what this caller may reach
+        // (see task-routes — only bots core shows it, only its own tasks).
+        setCrossCaller(req, caller);
       }
       // Successful auth — clear any accumulated failed-auth counter so a
       // legitimate client is never throttled by the backoff guard.
-      rateLimiter.recordAuthSuccess(clientIp);
+      rateLimiter.recordAuthSuccess(lockKey);
     }
 
     try {
@@ -383,6 +405,30 @@ export function startApiServer(options: ApiServerOptions): http.Server {
   return server;
 }
 
+/**
+ * Work out which local bot a relayed inbox message runs on, and with what.
+ * Always the bot the message was ADDRESSED to (`targetBot`): luckagent-core
+ * checks the sender may see that bot at enqueue time, so a `botName` inside
+ * the sender-controlled content must not redirect it to a different —
+ * possibly hidden — local bot. Such a message is dropped (null).
+ */
+export function resolveRelayTarget(message: { targetBot: string; chatId?: string | null; content: string }):
+  { botName: string; prompt: string; chatId: string; sendCards: boolean } | null {
+  const parsedContent = parseRelayContent(message.content);
+  const botName = message.targetBot;
+  if (typeof parsedContent?.botName === 'string' && parsedContent.botName && parsedContent.botName !== botName) {
+    return null;
+  }
+  const prompt = typeof parsedContent?.prompt === 'string' && parsedContent.prompt
+    ? parsedContent.prompt
+    : (typeof parsedContent?.content === 'string' && parsedContent.content ? parsedContent.content : message.content);
+  const chatId = typeof parsedContent?.chatId === 'string' && parsedContent.chatId
+    ? parsedContent.chatId
+    : (message.chatId || `agent-inbox-${botName}`);
+  const sendCards = typeof parsedContent?.sendCards === 'boolean' ? parsedContent.sendCards : true;
+  return { botName, prompt, chatId, sendCards };
+}
+
 function parseRelayContent(content: string): Record<string, any> | undefined {
   const trimmed = content.trim();
   if (!trimmed.startsWith('{')) return undefined;
@@ -394,7 +440,7 @@ function parseRelayContent(content: string): Record<string, any> | undefined {
   }
 }
 
-function watchAgentTeamsConfig(options: {
+export function watchAgentTeamsConfig(options: {
   botsConfigPath?: string;
   store: AgentTeamStore;
   logger: Logger;
@@ -414,7 +460,13 @@ function watchAgentTeamsConfig(options: {
     }, 250);
   };
   try {
-    const watcher = fs.watch(options.botsConfigPath, reload);
+    // Watch the DIRECTORY, not the file: bots.json is written atomically
+    // (tmp file + rename), which replaces the inode — a watch on the file
+    // itself went dead after the first save from the admin console.
+    const target = path.basename(options.botsConfigPath);
+    const watcher = fs.watch(path.dirname(options.botsConfigPath), (_event, filename) => {
+      if (filename === null || filename === undefined || filename.toString() === target) reload();
+    });
     watcher.unref?.();
     return watcher;
   } catch (err: any) {

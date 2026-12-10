@@ -1,13 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { globToRegExp } from '../src/housekeeping/glob.js';
 import { readZipEntries } from '../src/housekeeping/zip-index.js';
 import { defaultConfig, validateConfig, type HousekeepingConfig } from '../src/housekeeping/config.js';
-import { archiveTargetStatus } from '../src/housekeeping/actions.js';
+import { archiveFile, archiveTargetStatus, trashBatchDir, trashRoot } from '../src/housekeeping/actions.js';
 import { HousekeepingService, localArchiveIndexPath, seriesKey } from '../src/housekeeping/service.js';
+import { SeenLedger, ledgerKey, ledgerPath } from '../src/housekeeping/ledger.js';
 import { emptyProtection, extractPathRefs, protectFromScripts } from '../src/housekeeping/protect.js';
 import { claudeProjectsDir } from '../src/engines/claude/session-lister.js';
 
@@ -132,6 +133,14 @@ describe('validateConfig', () => {
     expect(pkl.some((r) => r.test('sep/work/x/a.npy'))).toBe(true);
   });
 
+  it('rejects the home dir (or anything above it) as the archive root', () => {
+    const base = defaultConfig();
+    for (const archiveRoot of ['~', '~/', homedir(), dirname(homedir()), '/']) {
+      expect(validateConfig({ ...base, archiveRoot }).ok, archiveRoot).toBe(false);
+    }
+    expect(validateConfig({ ...base, archiveRoot: '~/归档' }).ok).toBe(true);
+  });
+
   it('validates alert recipients: people by open_id, chats by chat_id; old chatId still read', () => {
     const base = defaultConfig();
     const ok = validateConfig({ ...base, alert: { enabled: true, bot: 'b', recipients: [{ type: 'user', id: 'ou_1', name: 'x' }, { type: 'chat', id: 'oc_2' }, { type: 'user', id: 'ou_1' }], minFreeGB: 10 } });
@@ -140,6 +149,32 @@ describe('validateConfig', () => {
     expect(validateConfig({ ...base, alert: { enabled: true, bot: 'b', recipients: [] } }).ok).toBe(false);
     const legacy = validateConfig({ ...base, alert: { enabled: true, bot: 'b', chatId: 'oc_9' } });
     expect(legacy.ok && legacy.config.alert.recipients).toEqual([{ type: 'chat', id: 'oc_9' }]);
+  });
+
+  it('older configs: archive rules become pressure-triggered, trash rules stay always; watermarks are checked', () => {
+    const old = { schedule: { enabled: true, cron: '0 3 * * *' }, archiveRoot: '/Volumes/NAS/a', rules: [
+      { id: 'a', name: 'a', kind: 'files', root: '~/projects', include: ['**'], minAgeDays: 30, action: 'archive' },
+      { id: 't', name: 't', kind: 'extracted-zip', root: '~/projects', include: ['**/*.zip'], minAgeDays: 3, action: 'trash' },
+    ] };
+    const v = validateConfig(old);
+    expect(v.ok && v.config.rules.map((r) => r.trigger)).toEqual(['pressure', 'always']);
+    expect(v.ok && v.config.pressure).toEqual({ startUsedPct: 70, stopUsedPct: 60 });
+    const trashPressure = { ...old, rules: [{ ...old.rules[1], trigger: 'pressure' }] };
+    expect(validateConfig(trashPressure)).toMatchObject({ ok: false, error: expect.stringContaining('回收站') });
+    expect(validateConfig({ ...old, pressure: { startUsedPct: 80, stopUsedPct: 78 } }).ok).toBe(false);
+    expect(validateConfig({ ...old, pressure: { startUsedPct: 99, stopUsedPct: 70 } }).ok).toBe(false);
+    expect(defaultConfig().rules.filter((r) => r.action === 'archive').every((r) => r.trigger === 'pressure')).toBe(true);
+  });
+
+  it('Trash retention: missing = 7 days, 0 turns it off, must be a whole number', () => {
+    const base = { schedule: { enabled: false, cron: '0 3 * * *' }, archiveRoot: '', rules: [] };
+    const v = validateConfig(base);
+    expect(v.ok && v.config.trash).toEqual({ keepDays: 7 });
+    expect(defaultConfig().trash).toEqual({ keepDays: 7 });
+    const off = validateConfig({ ...base, trash: { keepDays: 0 } });
+    expect(off.ok && off.config.trash.keepDays).toBe(0);
+    expect(validateConfig({ ...base, trash: { keepDays: 1.5 } }).ok).toBe(false);
+    expect(validateConfig({ ...base, trash: { keepDays: -1 } }).ok).toBe(false);
   });
 
   it('rejects dangerous roots, bad cron and zero-day rules', () => {
@@ -185,10 +220,13 @@ describe('HousekeepingService run', () => {
   const cfg = (archiveRoot: string): HousekeepingConfig => ({
     schedule: { enabled: false, cron: '0 3 * * *' },
     archiveRoot,
+    pressure: { startUsedPct: 80, stopUsedPct: 70 },
+    trash: { keepDays: 7 },
+    alert: { enabled: false, bot: '', recipients: [], minFreeGB: 15 },
     rules: [
-      { id: 'pkl', name: 'pkl', enabled: true, kind: 'files', root: '~/projects', include: ['*/work/**/*.pkl'], exclude: [], minAgeDays: 7, minSizeMB: 0, action: 'archive' },
-      { id: 'zip', name: 'zip', enabled: true, kind: 'extracted-zip', root: '~/projects', include: ['**/*.zip'], exclude: ['*/outputs/**'], minAgeDays: 1, minSizeMB: 0, action: 'trash' },
-      { id: 'codex', name: 'codex', enabled: true, kind: 'codex-exec-sessions', root: '~/.codex/sessions', include: ['**/*.jsonl'], exclude: [], minAgeDays: 1, minSizeMB: 0, action: 'trash' },
+      { id: 'pkl', name: 'pkl', enabled: true, kind: 'files', root: '~/projects', include: ['*/work/**/*.pkl'], exclude: [], minAgeDays: 7, minSizeMB: 0, action: 'archive', trigger: 'always' },
+      { id: 'zip', name: 'zip', enabled: true, kind: 'extracted-zip', root: '~/projects', include: ['**/*.zip'], exclude: ['*/outputs/**'], minAgeDays: 1, minSizeMB: 0, action: 'trash', trigger: 'always' },
+      { id: 'codex', name: 'codex', enabled: true, kind: 'codex-exec-sessions', root: '~/.codex/sessions', include: ['**/*.jsonl'], exclude: [], minAgeDays: 1, minSizeMB: 0, action: 'trash', trigger: 'always' },
     ],
   });
 
@@ -227,6 +265,61 @@ describe('HousekeepingService run', () => {
     expect(svc.listRuns()[0]).toMatchObject({ id: run.id, dryRun: true });
   });
 
+  it('empties recycle-bin batches once they are keepDays old, marks their entries purged, leaves the rest', async () => {
+    const at = (daysAgo: number) => {
+      const d = new Date(NOW - daysAgo * DAY);
+      d.setHours(3, 0, 0, 0);
+      return d.getTime();
+    };
+    const oldBatch = trashBatchDir(at(7)); // same weekday last week → due today
+    const keptBatch = trashBatchDir(at(6));
+    put(join(oldBatch, 'projects__sep__inputs__a.zip'), 'AAAA');
+    put(join(oldBatch, 'projects__sep__inputs__b.zip'), 'BB');
+    put(join(keptBatch, 'projects__sep__inputs__c.zip'), 'C');
+    put(join(trashRoot(), '我的东西/x.txt'), 'mine'); // not a name we make
+    put(join(trashRoot(), 'report.pdf'), 'mine');
+    put(join(home, '.Trash/20200101-0300/y.txt'), 'system Trash'); // never ours
+    // The run that trashed into the old batch.
+    const runs = join(home, '.luckagent/housekeeping/runs');
+    const rec = {
+      id: '20261130-030000-abcd', trigger: 'schedule', dryRun: false, status: 'done', startedAt: at(7), finishedAt: at(7) + 1000,
+      rules: [], totals: { matched: 2, matchedBytes: 6, done: 2, doneBytes: 6, skipped: 0, errors: 0 }, trashDir: oldBatch,
+      entries: [{ ruleId: 'zip', path: join(home, 'projects/sep/inputs/a.zip'), size: 4, mtimeMs: at(9), status: 'trashed', dest: join(oldBatch, 'projects__sep__inputs__a.zip') }],
+    };
+    const { entries: _e, ...sum } = rec;
+    put(join(runs, `${rec.id}.json`), JSON.stringify(rec));
+    put(join(runs, `${rec.id}.sum.json`), JSON.stringify(sum));
+
+    const svc = new HousekeepingService(undefined, undefined, clock);
+    svc.saveConfig({ ...cfg(''), rules: [] });
+    const status = svc.trashStatus();
+    expect(status.map((b) => [b.dir, b.files, b.bytes])).toEqual([[oldBatch, 2, 6], [keptBatch, 1, 1]]);
+
+    const preview = await svc.run({ trigger: 'manual', dryRun: true });
+    expect(preview.trashPurge).toMatchObject({ keepDays: 7, files: 2, bytes: 6, batches: [{ dir: oldBatch, status: 'pending' }] });
+    expect(existsSync(oldBatch)).toBe(true);
+
+    // Only full runs empty the recycle bin.
+    await svc.run({ trigger: 'manual', dryRun: false, ruleIds: ['none'] });
+    expect(existsSync(oldBatch)).toBe(true);
+
+    const run = await svc.run({ trigger: 'schedule', dryRun: false });
+    expect(run.trashPurge?.batches).toEqual([expect.objectContaining({ dir: oldBatch, status: 'purged', files: 2 })]);
+    expect(existsSync(oldBatch)).toBe(false);
+    expect(existsSync(keptBatch)).toBe(true);
+    expect(existsSync(join(trashRoot(), '我的东西/x.txt'))).toBe(true);
+    expect(existsSync(join(trashRoot(), 'report.pdf'))).toBe(true);
+    expect(existsSync(join(home, '.Trash/20200101-0300/y.txt'))).toBe(true);
+    expect(svc.getRun(rec.id)!.entries[0]).toMatchObject({ status: 'purged', note: expect.stringContaining('彻底删除') });
+    await expect(svc.restore(rec.id)).resolves.toEqual([]);
+
+    // keepDays 0: nothing is ever deleted.
+    svc.saveConfig({ ...cfg(''), rules: [], trash: { keepDays: 0 } });
+    const off = await svc.run({ trigger: 'schedule', dryRun: false });
+    expect(off.trashPurge).toBeUndefined();
+    expect(existsSync(keptBatch)).toBe(true);
+  });
+
   it('archives with verification, trashes, and logs everything', async () => {
     seed();
     const archive = join(home, 'archive');
@@ -238,11 +331,12 @@ describe('HousekeepingService run', () => {
     expect(existsSync(join(home, 'projects/sep/work/old.pkl'))).toBe(false);
     expect(readFileSync(join(archive, 'projects/sep/work/old.pkl'), 'utf-8')).toBe('OLD');
     expect(readFileSync(join(archive, '归档清单.tsv'), 'utf-8')).toContain('projects/sep/work/old.pkl');
-    // trashed: moved into a per-run folder in ~/.Trash
+    // trashed: moved into a per-run folder in our recycle bin, not the system Trash
+    expect(existsSync(join(home, '.Trash'))).toBe(false);
     expect(existsSync(join(home, 'projects/sep/inputs/done.zip'))).toBe(false);
-    const trash = readdirSync(join(home, '.Trash'));
+    const trash = readdirSync(trashRoot());
     expect(trash).toHaveLength(1);
-    expect(readdirSync(join(home, '.Trash', trash[0])).sort()).toEqual([
+    expect(readdirSync(join(trashRoot(), trash[0])).sort()).toEqual([
       '.codex__sessions__2026__10__a.jsonl',
       'projects__sep__inputs__done.zip',
     ]);
@@ -289,6 +383,51 @@ describe('HousekeepingService run', () => {
     expect(existsSync(join(home, 'projects/sep/work/old.pkl'))).toBe(true);
   });
 
+  it('an error while preparing a run marks it failed and releases the lock (later runs still start)', async () => {
+    seed();
+    // The bot's memory dir exists but can't be listed → buildProtection throws before the main loop.
+    const memDir = join(claudeProjectsDir(join(home, 'projects/sep')), 'memory');
+    mkdirSync(memDir, { recursive: true });
+    chmodSync(memDir, 0o000);
+    try {
+      const svc = new HousekeepingService(undefined, undefined, clock);
+      svc.saveConfig(cfg(join(home, 'archive')));
+      await expect(svc.run({ trigger: 'manual', dryRun: false })).rejects.toThrow();
+      expect(svc.listRuns()[0]).toMatchObject({ status: 'failed' });
+      expect(existsSync(join(home, 'projects/sep/work/old.pkl'))).toBe(true); // nothing touched
+
+      chmodSync(memDir, 0o755);
+      const next = await svc.run({ trigger: 'manual', dryRun: true }); // not "已有任务在执行"
+      expect(next.status).toBe('done');
+    } finally {
+      chmodSync(memDir, 0o755);
+    }
+  });
+
+  it('never deletes the original when the archive destination is the file itself', async () => {
+    const file = join(home, 'projects/sep/work/only-copy.pkl');
+    put(file, 'PRECIOUS', 10);
+    const st = statSync(file);
+    const res = await archiveFile({ abs: file, rel: 'sep/work/only-copy.pkl', size: st.size, mtimeMs: st.mtimeMs, touchedMs: st.mtimeMs } as any, home);
+    expect(res.status).toBe('error');
+    expect(readFileSync(file, 'utf-8')).toBe('PRECIOUS');
+  });
+
+  it('an unreadable script in work/ does not fail the run', async () => {
+    seed();
+    const script = join(home, 'projects/sep/work/locked.py');
+    put(script, 'open("inputs/x/a.txt")');
+    chmodSync(script, 0o000);
+    try {
+      const svc = new HousekeepingService(undefined, undefined, clock);
+      svc.saveConfig(cfg(join(home, 'archive')));
+      const run = await svc.run({ trigger: 'manual', dryRun: true });
+      expect(run.status).toBe('done');
+    } finally {
+      chmodSync(script, 0o644);
+    }
+  });
+
   it('judges age by max(mtime, ctime): unzipped / cp -p material that just arrived is not "old"', async () => {
     seed();
     // real clock: every seeded file was created moments ago, whatever its mtime says
@@ -328,7 +467,7 @@ describe('HousekeepingService run', () => {
     put(join(home, 'projects/sep/work/tpl.pptx'), 'TPL', 40);
     put(join(home, 'projects/sep/.claude/skills/report/SKILL.md'), '模板用 `work/tpl.pptx`');
     const c = cfg(join(home, 'archive'));
-    c.rules.push({ id: 'media', name: 'media', enabled: true, kind: 'files', root: '~/projects', include: ['*/work/**/*.pptx'], exclude: [], minAgeDays: 30, minSizeMB: 0, action: 'archive' });
+    c.rules.push({ id: 'media', name: 'media', enabled: true, kind: 'files', root: '~/projects', include: ['*/work/**/*.pptx'], exclude: [], minAgeDays: 30, minSizeMB: 0, action: 'archive', trigger: 'always' });
     const svc = new HousekeepingService(undefined, undefined, clock);
     svc.saveConfig(c);
     const run = await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['media'] });
@@ -391,6 +530,118 @@ describe('HousekeepingService run', () => {
     expect(listed.map((x) => x.id).sort()).toEqual([p.id, r.id].sort());
     expect((listed[0] as unknown as { entries?: unknown }).entries).toBeUndefined();
     expect(svc.getRun(r.id)!.entries.length).toBeGreaterThan(0);
+  });
+
+  /** A fake disk: `used` of `total` bytes, shared by every path. */
+  const disk = (total: number, used: number) => ({ diskUsage: () => ({ totalBytes: total, freeBytes: total - used }) });
+  const pressureCfg = (archiveRoot: string): HousekeepingConfig => {
+    const c = cfg(archiveRoot);
+    c.rules[0].trigger = 'pressure';
+    c.rules.push({ id: 'media', name: 'media', enabled: true, kind: 'files', root: '~/projects', include: ['*/work/**/*.png'], exclude: [], minAgeDays: 7, minSizeMB: 0, action: 'archive', trigger: 'pressure' });
+    return c;
+  };
+  function seedPressure(): void {
+    put(join(home, 'projects/sep/work/a.pkl'), 'x'.repeat(100), 40);
+    put(join(home, 'projects/sep/work/b.png'), 'x'.repeat(100), 30);
+    put(join(home, 'projects/sep/work/c.pkl'), 'x'.repeat(100), 20);
+  }
+
+  it('pressure rules archive nothing while the disk is below the start line, and say so in previews', async () => {
+    seedPressure();
+    // drive missing too: irrelevant when there is nothing to archive, so no warning
+    const sent: string[] = [];
+    const svc = new HousekeepingService(undefined, undefined, { ...clock, ...disk(1000, 500), notify: async (_b, _r, t) => void sent.push(t) });
+    const c = pressureCfg('/Volumes/__hk_test_missing__/archive');
+    c.alert = { enabled: true, bot: 'sepbot', recipients: [{ type: 'user', id: 'ou_roy' }], minFreeGB: 0.000001 };
+    svc.saveConfig(c);
+    const p = await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl', 'media'] });
+    expect(p.entries.map((e) => e.status)).toEqual(['deferred', 'deferred', 'deferred']);
+    expect(p.entries[0].note).toMatch(/50%.*未到 80%/);
+    expect(p.pressure?.[0]).toMatchObject({ triggered: false, candidates: 3, candidateBytes: 300 });
+    const r = await svc.run({ trigger: 'schedule', dryRun: false, ruleIds: ['pkl', 'media'] });
+    expect(r.totals).toMatchObject({ done: 0, deferred: 3 });
+    expect(r.entries).toHaveLength(0); // real runs only count deferred files
+    expect(r.warnings).toBeUndefined();
+    expect(sent).toHaveLength(0);
+    expect(existsSync(join(home, 'projects/sep/work/a.pkl'))).toBe(true);
+  });
+
+  it('over the start line: archives oldest first across rules on the disk, until back under the stop line', async () => {
+    seedPressure();
+    const archive = join(home, 'archive');
+    // 85% used; down to 70% means 150 bytes must go → the two oldest (a.pkl, then b.png from another rule)
+    const svc = new HousekeepingService(undefined, undefined, { ...clock, ...disk(1000, 850) });
+    svc.saveConfig(pressureCfg(archive));
+    const p = await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl', 'media'] });
+    const plan = Object.fromEntries(p.entries.map((e) => [e.path.split('/').pop(), e.status]));
+    expect(plan).toEqual({ 'a.pkl': 'pending', 'b.png': 'pending', 'c.pkl': 'deferred' });
+    const r = await svc.run({ trigger: 'manual', dryRun: false, ruleIds: ['pkl', 'media'] });
+    expect(existsSync(join(home, 'projects/sep/work/a.pkl'))).toBe(false);
+    expect(existsSync(join(home, 'projects/sep/work/b.png'))).toBe(false);
+    expect(existsSync(join(home, 'projects/sep/work/c.pkl'))).toBe(true);
+    expect(r.pressure?.[0]).toMatchObject({ triggered: true, needBytes: 150, doneBytes: 200 });
+    // the fake disk didn't actually shrink, so the run reports it is still over the line
+    expect(r.warnings?.join()).toMatch(/仍有 85%/);
+  });
+
+  it('starts a pressure run on its own when automatic runs are on, at most every few hours', async () => {
+    seedPressure();
+    const svc = new HousekeepingService(undefined, undefined, { ...clock, ...disk(1000, 900) });
+    const c = pressureCfg(join(home, 'archive'));
+    svc.saveConfig(c);
+    expect(await svc.checkPressure()).toBeNull(); // automatic runs are off
+    c.schedule.enabled = true;
+    svc.saveConfig(c);
+    const run = await svc.checkPressure();
+    expect(run).toMatchObject({ trigger: 'pressure', dryRun: false });
+    expect(run!.totals.done).toBeGreaterThan(0);
+    expect(await svc.checkPressure()).toBeNull();
+    svc.stop();
+  });
+
+  it('ages files from the first-seen ledger: an old first sighting survives a ctime reset', async () => {
+    put(join(home, 'projects/sep/work/old.pkl'), 'OLD', 100);
+    const f = join(home, 'projects/sep/work/old.pkl');
+    // real clock: ctime is now, as after a migration — without the ledger the file looks new
+    const svc = new HousekeepingService(undefined, undefined);
+    svc.saveConfig(cfg(join(home, 'archive')));
+    expect((await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl'] })).totals.matched).toBe(0);
+    // the ledger carried over from the old machine remembers it from 90 days ago
+    const { statSync } = await import('node:fs');
+    const st = statSync(f);
+    const t = Date.now() - 90 * DAY;
+    writeFileSync(ledgerPath(), JSON.stringify({ version: 1, entries: { [ledgerKey(f, st.size, st.mtimeMs)]: [t, t] }, dismissed: [] }));
+    const svc2 = new HousekeepingService(undefined, undefined);
+    expect((await svc2.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl'] })).totals.matched).toBe(1);
+    expect(ledgerKey(f, 3, 1.7)).toMatch(/^~\/projects\/sep\/work\/old\.pkl\t3\t1$/);
+  });
+
+  it('spots a bulk change (migration) and, once confirmed, ages those files by mtime', async () => {
+    put(join(home, 'projects/sep/work/a.pkl'), 'A', 100);
+    put(join(home, 'projects/sep/work/b.pkl'), 'B', 100);
+    put(join(home, 'projects/sep/work/new.pkl'), 'N', 0);
+    const svc = new HousekeepingService(undefined, undefined);
+    svc.saveConfig(cfg(join(home, 'archive')));
+    await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl'] });
+    expect(svc.getBulkChange()).toBeNull(); // real threshold is hundreds of files
+    const bulk = SeenLedger.load().detectBulk({ minFiles: 2, minShare: 0.5 });
+    expect(bulk).toMatchObject({ files: 2, total: 3 });
+    expect(svc.rebaseBulk(bulk!.from, bulk!.to)).toBe(2);
+    const run = await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl'] });
+    expect(run.entries.map((e) => e.path.split('/').pop()).sort()).toEqual(['a.pkl', 'b.pkl']);
+    // ruled on: not suggested again
+    expect(SeenLedger.load().detectBulk({ minFiles: 1, minShare: 0 })).toBeNull();
+  });
+
+  it('a restored file counts as just arrived, so the next run leaves it alone', async () => {
+    seed();
+    const svc = new HousekeepingService(undefined, undefined, clock);
+    svc.saveConfig(cfg(join(home, 'archive')));
+    const run = await svc.run({ trigger: 'manual', dryRun: false, ruleIds: ['pkl'] });
+    const pkl = join(home, 'projects/sep/work/old.pkl');
+    expect((await svc.restore(run.id, [pkl]))[0].ok).toBe(true);
+    const again = await svc.run({ trigger: 'manual', dryRun: true, ruleIds: ['pkl'] });
+    expect(again.entries.some((e) => e.path === pkl)).toBe(false);
   });
 
   it('skips archive rules when the drive is not mounted', async () => {

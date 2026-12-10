@@ -25,6 +25,7 @@ teammates unless you send it through the team mailbox.
 luckagent teams create <team> --description "..."
 luckagent teams agents spawn <team> <name> --role <role> --prompt "..."  # engine defaults to the owning bot
 luckagent teams dispatch <team> <name> "<subject>" --description "..." --plain
+luckagent teams wait <team> <taskId>...          # block until settled, print compact reports
 luckagent teams next <team> <name> --summary
 luckagent teams runs list <team>
 luckagent teams status <team> --summary
@@ -33,10 +34,43 @@ luckagent teams status <team> --summary
 Lead rules:
 - Keep the team task list current.
 - Prefer `luckagent teams dispatch` over separate `tasks create` + `tasks update --owner` + `send`; it creates the task, assigns the owner, and wakes the teammate in one command.
-- Use `agents spawn` without `--engine` to inherit the owning bot engine. Pass `--engine codex|claude|deepseek|minimax` to select a different engine explicitly.
+- Dispatch and wait in ONE Bash call instead of polling: `a=$(luckagent teams dispatch <team> <name> "<subject>" --id --description - <<'EOF' ... EOF)` then `luckagent teams wait <team> $a` (list several ids to wait for parallel tasks). `wait` exits 0 when all completed, 1 if any is blocked/deleted, 2 on timeout; long reports are truncated with a pointer to `tasks get`.
+- Use `agents spawn` without `--engine` to inherit the owning bot engine. Pass `--engine codex|antigravity|claude|deepseek|minimax` to select a different engine explicitly.
 - Use `next` to inspect a teammate's unread messages and open assigned tasks before deciding whether to send more work.
 - Integrate completed work before reporting to the user.
 - Stop or delete the team when the work is done.
+
+## Lead Mode (`leadTeam` in bots.json)
+
+A bot with `"leadTeam": { "team": "<team>" }` leads that resident team to save
+its own tokens: the bridge appends compact lead rules (team name + roster +
+the dispatch/wait one-liner) to the system prompt, so you do not need to load
+this skill or probe `list`/`status` first. The lead session is rolled over
+(with a handoff summary) once the last context passes `rolloverAtTokens`
+(default 80k; 0 disables). See docs/design-notes.md "X".
+
+Turning it on: the admin console bot form has a "指挥模式" section (switch,
+team, threshold). An empty team name means `<bot name lowercased>-team`; a
+missing team is created on save with `worker` + `checker` on DeepSeek. One
+team per lead bot. Restart the bridge to apply. Recommended lead connection:
+local Claude login (`modelConnection: "local"`).
+
+Lead-mode rules in short: don't redo members' work; dispatch everything at
+once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
+not to read worker's results) and reconcile every column; run
+`luckagent teams wait` in the FOREGROUND in the same command as the dispatch
+(never `run_in_background`, never reply "waiting…" first — a reply produced
+after a background task returns does not reach the chat); merge all
+verification into one command (evidence → acceptance commands → `git diff` →
+≤5 spot checks); test tasks need reverse-verification output; send problems
+back (≤2 rework rounds); reply to the user in ≤15 lines.
+
+Runtime notes: members run on the execution host bot (`luckagent`, else the
+first registered bot) with its DeepSeek connection and working directory, so
+put target paths in the task. While the lead waits, its card refreshes every
+8s with each member's latest step (`LUCKAGENT_LEAD_PROGRESS_REFRESH_MS`).
+Member sessions (`team:*`) roll over at 60k context
+(`LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS`, 0 disables).
 
 ## Teammate Workflow
 
@@ -51,6 +85,8 @@ luckagent teams send <team> lead "Completed task <taskId>: ..."
 ```
 
 Teammate rules:
+- Your final reply becomes the task result the lead reviews. End it with an "Evidence" section: commands run + exit codes (last lines only), `git diff --stat` or output file paths, each acceptance criterion ✅/❌, and anything unsure or unfinished. Write large outputs to files instead of pasting them.
+- If the task is writing tests, temporarily break the code under test, paste the failing output, then restore it.
 - Claim a task before working on it.
 - Prefer available tasks in ID order.
 - Mark a task completed only after the requested verification is done.
@@ -104,7 +140,7 @@ Supervisor behavior:
 - Default max parallelism per agent is `4`.
 - Override with `LUCKAGENT_AGENT_TEAM_MAX_PARALLEL_PER_AGENT=<n>`.
 - Parallel runs use isolated run-scoped chats like
-  `team:<team>:<agent>:<runId>` so one Codex session does not bleed into
+  `team:<team>:<agent>:<runId>` so one teammate session does not bleed into
   another. Single non-parallel runs keep the stable `team:<team>:<agent>` chat.
 - The agent remains `working` until all its running tasks finish.
 
@@ -157,8 +193,8 @@ Operational knobs:
   agent. Default: `4`.
 - The supervisor sets the configured session engine for the teammate chat, but
   currently does not validate engine capabilities before dispatch.
-- New CLI-spawned teammates default to `codex`; resident teams should still set
-  `engine: "codex"` explicitly for reproducibility.
+- New CLI-spawned teammates default to `claude`; resident teams should still set
+  `engine` (`"claude"` or `"deepseek"`) explicitly for reproducibility.
 
 ## Card Display
 
@@ -185,8 +221,8 @@ reconciles these teams at startup and hot-reloads them unless
       "chatIds": ["team:luckagent-dev:cli-engineer", "team:luckagent-dev:runtime-engineer"],
       "displayChatIds": ["oc_feishu_chat_id"],
       "agents": [
-        { "name": "cli-engineer", "role": "implementation", "engine": "codex", "prompt": "Own teams CLI, command UX, tests, and docs." },
-        { "name": "runtime-engineer", "role": "runtime", "engine": "codex", "prompt": "Own bridge runtime, store, supervisor, and cards." }
+        { "name": "cli-engineer", "role": "implementation", "engine": "claude", "prompt": "Own teams CLI, command UX, tests, and docs." },
+        { "name": "runtime-engineer", "role": "runtime", "engine": "deepseek", "prompt": "Own bridge runtime, store, supervisor, and cards." }
       ],
       "tasks": [
         { "id": 8, "subject": "Document Agent Teams workflow", "owner": "cli-engineer", "status": "pending" }

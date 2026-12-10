@@ -38,7 +38,7 @@ import { AsyncQueue } from '../../utils/async-queue.js';
 import type { SDKMessage, TeamEvent, ApiContext } from './executor.js';
 import { apply1MContextSettings, resolveClaudePath } from './executor.js';
 import { makeCanUseTool } from './exit-plan-mode.js';
-import { createMemoryGuardHook } from '../../utils/memory-export-guard.js';
+import { createMemoryGuardHook, defaultDenialLogPath } from '../../utils/memory-export-guard.js';
 import { ptyQuery } from './pty/pty-query.js';
 import type {
   PtyQueryOptions,
@@ -439,6 +439,7 @@ export class PersistentClaudeExecutor extends EventEmitter {
       appendSections.push(
         `## Luckagent API\nYou are running as bot "${ctx.botName}" in chat "${ctx.chatId}".\nUse the /luckagent skill for full API documentation (agent bus, scheduling, bot management).`,
       );
+      if (ctx.leadModePrompt) appendSections.push(ctx.leadModePrompt);
       if (ctx.groupMembers && ctx.groupMembers.length > 0) {
         const others = ctx.groupMembers.filter((m) => m !== ctx.botName);
         if (ctx.groupId) {
@@ -748,6 +749,13 @@ export class PersistentClaudeExecutor extends EventEmitter {
   getSessionId(): string | undefined { return this.sessionId; }
   getState(): ExecutorState { return this.state; }
   hasActiveTurn(): boolean { return this.activeTurn !== null; }
+
+  /**
+   * True while a turn is running or the session is blocked on a user answer
+   * (AskUserQuestion / plan approval) — i.e. shutting it down would lose
+   * work the user is waiting on. Used by the registry to pick LRU victims.
+   */
+  isBusy(): boolean { return this.activeTurn !== null || this.pendingQuestionResolvers.size > 0; }
   getLastActivityAt(): number { return this.lastActivityAt; }
 
   // ── Internals ─────────────────────────────────────────────────────────────
@@ -891,7 +899,11 @@ export class PersistentClaudeExecutor extends EventEmitter {
       };
     };
 
-    const memoryGuardHook = createMemoryGuardHook(this.options.logger); // [design-note U]
+    const memoryGuardHook = createMemoryGuardHook(this.options.logger, { // [design-note U]
+      denialLogPath: defaultDenialLogPath(),
+      bot: this.options.apiContext?.botName,
+      chatId: this.options.apiContext?.chatId,
+    });
     return {
       PreToolUse: [
         {
@@ -1181,8 +1193,11 @@ export class PersistentClaudeExecutor extends EventEmitter {
     try {
       await this.start();
     } catch (err) {
-      this.options.logger.error({ err }, 'PersistentExecutor: restart failed');
-      this.transition('crashed');
+      // Terminal: 'closed' (not a dangling 'crashed') so the registry's close
+      // handler runs — 'crashed' was already emitted, so it parks the slot for
+      // a backed-off respawn instead of leaving a dead executor in the pool.
+      this.options.logger.error({ err }, 'PersistentExecutor: restart failed; closing');
+      this.transition('closed');
     }
   }
 }

@@ -1,9 +1,11 @@
+import { normalizeLeadTeam, type LeadTeamConfig } from './agent-teams/lead-mode.js';
 import * as dotenv from 'dotenv';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { applyModelConnection, type ModelConnection } from './model-connections.js';
 import type { AgentTeamConfig } from './agent-teams/team-store.js';
+import { applyAppTimezone } from './utils/timezone.js';
 
 /**
  * Keys already present in the process environment before any env file was
@@ -41,6 +43,8 @@ function loadEnvFiles(): void {
 }
 
 loadEnvFiles();
+// Pin the app timezone before anything formats a date (host may be in another zone).
+applyAppTimezone();
 
 /** Agent engine backing a bot. */
 export type EngineName = 'claude' | 'deepseek' | 'minimax' | 'codex' | 'antigravity';
@@ -173,6 +177,12 @@ export interface BotConfigBase {
     /** Max concurrent executors per bot (LRU-evicted past this). Default 20. */
     maxConcurrent?: number;
   };
+  /**
+   * [design-note X] Lead mode: this bot coordinates the given resident Agent
+   * Team and keeps its own token use low (compact lead rules in the system
+   * prompt; session rolled over once context passes `rolloverAtTokens`).
+   */
+  leadTeam?: LeadTeamConfig;
 }
 
 export interface VoiceReplyConfig {
@@ -328,6 +338,8 @@ export interface FeishuBotJsonEntry extends EngineJsonFields {
   groupOnly?: boolean;
   /** open_ids allowed to private-chat even when groupOnly is on (e.g. the admin). */
   groupOnlyAllowUsers?: string[];
+  /** See BotConfigBase.leadTeam. A bare string is shorthand for `{ team }`. */
+  leadTeam?: LeadTeamConfig | string;
 }
 
 function feishuBotFromJson(entry: FeishuBotJsonEntry): BotConfig {
@@ -347,6 +359,7 @@ function feishuBotFromJson(entry: FeishuBotJsonEntry): BotConfig {
     ...(entry.privateRequireMention ? { privateRequireMention: true } : {}),
     ...(entry.groupOnly ? { groupOnly: true } : {}),
     ...(entry.groupOnlyAllowUsers?.length ? { groupOnlyAllowUsers: entry.groupOnlyAllowUsers } : {}),
+    ...(normalizeLeadTeam(entry.leadTeam) ? { leadTeam: normalizeLeadTeam(entry.leadTeam) } : {}),
     ...(entry.engine ? { engine: entry.engine } : {}),
     ...(entry.codex ? { codex: entry.codex } : {}),
     ...(entry.antigravity ? { antigravity: entry.antigravity } : {}),

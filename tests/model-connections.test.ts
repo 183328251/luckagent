@@ -68,6 +68,13 @@ describe('connection resolution and authentication isolation', () => {
     expect(b.claude.model).toBe(connection.model);
     expect(resolveClaudeAuthEnv(b)?.ANTHROPIC_API_KEY).toBe(connection.apiKey);
   });
+  it('never carries a saved API key over to a different host', () => {
+    const previous = { ...connection, baseUrl: 'https://api.good.test', apiKey: 'sk-saved' };
+    const { apiKey: _k, ...withoutKey } = previous;
+    expect(() => parseModelConnection({ ...withoutKey, baseUrl: 'https://evil.test' }, 'id', previous)).toThrow(/重新填写 API Key/);
+    expect(parseModelConnection({ ...withoutKey, baseUrl: 'https://evil.test', apiKey: 'sk-new' }, 'id', previous).apiKey).toBe('sk-new');
+    expect(parseModelConnection({ ...withoutKey, baseUrl: 'https://api.good.test/v2' }, 'id', previous).apiKey).toBe('sk-saved');
+  });
   it('rejects dangling references and credential-bearing URLs', () => {
     expect(() => validateConnectionSelection('missing', cfg)).toThrow();
     expect(() => parseModelConnection({ ...connection, baseUrl: 'https://user:password@host.test' }, 'id')).toThrow();
@@ -165,7 +172,7 @@ describe('admin model connection lifecycle', () => {
     let status = 0;
     let result = '';
     const res = { writeHead(code: number) { status = code; }, end(value: string) { result = value; } };
-    const work = handleModelConnectionRoutes({ botsConfigPath: file, registry: { listRegistered: () => running } } as RouteContext, req as unknown as IncomingMessage, res as unknown as ServerResponse, method, `/admin/api/model-connections${suffix}`);
+    const work = handleModelConnectionRoutes({ botsConfigPath: file, registry: { listRegistered: () => running } } as unknown as RouteContext, req as unknown as IncomingMessage, res as unknown as ServerResponse, method, `/admin/api/model-connections${suffix}`);
     req.end(body === undefined ? '' : JSON.stringify(body));
     await work;
     return { status, data: JSON.parse(result), raw: result };

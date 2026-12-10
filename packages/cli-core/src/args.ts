@@ -4,6 +4,19 @@ export interface ParsedArgs {
 }
 
 /**
+ * Only tokens shaped like a flag are flags: `--name`, `--name=value`, `-n`.
+ * Anything else that merely starts with a dash — a Markdown list body
+ * ("- item\n- item"), "-5", "- " — is a positional value. Before, such a
+ * memory body was swallowed as a flag and the doc was created empty.
+ */
+const LONG_FLAG = /^--[A-Za-z][\w.-]*(=[\s\S]*)?$/;
+const SHORT_FLAG = /^-[A-Za-z][\w-]*$/;
+
+function isFlagToken(a: string): boolean {
+  return LONG_FLAG.test(a) || SHORT_FLAG.test(a);
+}
+
+/**
  * Light argparse. Supports `--name value`, `--name=value`, and `-n value`.
  * `--` ends flag parsing.
  */
@@ -17,14 +30,15 @@ export function parseArgs(argv: string[]): ParsedArgs {
       positional.push(...argv.slice(i + 1));
       break;
     }
-    if (a.startsWith('--')) {
+    if (LONG_FLAG.test(a)) {
       const eq = a.indexOf('=');
       if (eq >= 0) {
         flags[a.slice(2, eq)] = a.slice(eq + 1);
         i++;
       } else {
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('-')) {
+        // A lone "-" is a value (conventionally "read from stdin"), not a flag.
+        if (next !== undefined && !isFlagToken(next) && next !== '--') {
           flags[a.slice(2)] = next;
           i += 2;
         } else {
@@ -32,9 +46,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
           i++;
         }
       }
-    } else if (a.startsWith('-') && a.length > 1) {
+    } else if (SHORT_FLAG.test(a)) {
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('-')) {
+      if (next !== undefined && !isFlagToken(next) && next !== '--') {
         flags[a.slice(1)] = next;
         i += 2;
       } else {

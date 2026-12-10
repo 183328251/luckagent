@@ -12,7 +12,7 @@ class Client extends EventEmitter {
   goal: any = null;
   respond = vi.fn();
   async close() {}
-  async call(method: string, params: any) {
+  async call(method: string, params: any): Promise<Record<string, unknown>> {
     this.calls.push({ method, params });
     if (['thread/start', 'thread/resume', 'thread/fork'].includes(method))
       return {

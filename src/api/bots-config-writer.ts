@@ -122,16 +122,26 @@ export function batchSetBotEngine(configPath: string, names: unknown, engine: un
  * stripped) `apiKey` must not wipe the stored secret. Arrays and scalars
  * replace wholesale.
  */
-function mergeInto(target: Record<string, unknown>, updates: Record<string, unknown>): void {
+/** Top-level blocks replaced wholesale on update (no secrets inside, and a
+ * dropped sub-key — e.g. leadTeam.rolloverAtTokens back to default — must go). */
+const REPLACE_WHOLE_KEYS = new Set(['leadTeam']);
+
+/** Keys that would reach Object.prototype through `target[key]` (JSON.parse keeps `__proto__` as an own key). */
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function mergeInto(target: Record<string, unknown>, updates: Record<string, unknown>, topLevel = true): void {
   for (const [key, value] of Object.entries(updates)) {
+    if (UNSAFE_KEYS.has(key)) continue;
     if (key === 'name' || key === 'platform') continue; // immutable
     if (value === undefined || value === null || value === '') {
       delete target[key];
+    } else if (topLevel && REPLACE_WHOLE_KEYS.has(key)) {
+      target[key] = value;
     } else if (
       value && typeof value === 'object' && !Array.isArray(value)
       && target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])
     ) {
-      mergeInto(target[key] as Record<string, unknown>, value as Record<string, unknown>);
+      mergeInto(target[key] as Record<string, unknown>, value as Record<string, unknown>, false);
       if (Object.keys(target[key] as object).length === 0) delete target[key];
     } else {
       target[key] = value;

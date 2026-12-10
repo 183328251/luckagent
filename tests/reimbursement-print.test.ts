@@ -60,7 +60,7 @@ function harness(records = [detail()]) {
     financeReady: vi.fn(async () => true),
   };
   const sender = {
-    sendText: vi.fn(async () => 'text'),
+    sendText: vi.fn(async (_chatId: string, _text: string) => 'text'),
     sendCard: vi.fn(async (_chat: string, _content: string) => 'card'),
     updateCard: vi.fn(async (_messageId: string, _content: string) => true),
     uploadFile: vi.fn(async () => 'file'),

@@ -8,6 +8,7 @@ import { installSkillsToWorkDir } from '../skills-installer.js';
 import { resolveEngineName } from '../../engines/index.js';
 import { defaultWorkDirFor, expandUserPath } from '../../config.js';
 import { jsonResponse, parseJsonBody } from './helpers.js';
+import { ensureLeadTeam, parseLeadTeamInput } from '../lead-team-admin.js';
 import type { RouteContext } from './types.js';
 
 export async function handleBotRoutes(
@@ -162,6 +163,15 @@ export async function handleBotRoutes(
       jsonResponse(res, 400, { error: 'Missing required field: name' });
       return true;
     }
+    const leadInput = parseLeadTeamInput(body, name);
+    if (leadInput.kind === 'error') {
+      jsonResponse(res, 400, { error: leadInput.error });
+      return true;
+    }
+    if (leadInput.kind === 'enable' && !ctx.agentTeamStore) {
+      jsonResponse(res, 503, { error: '团队库不可用，无法开启指挥模式' });
+      return true;
+    }
     if (platform !== 'feishu') {
       jsonResponse(res, 400, { error: 'platform must be "feishu"' });
       return true;
@@ -204,6 +214,7 @@ export async function handleBotRoutes(
       ...(body.budgetLimitDaily ? { budgetLimitDaily: body.budgetLimitDaily } : {}),
       ...(body.maxConcurrentTasks ? { maxConcurrentTasks: body.maxConcurrentTasks } : {}),
       ...(body.ttsVoice ? { ttsVoice: body.ttsVoice } : {}),
+      ...(leadInput.kind === 'enable' ? { leadTeam: leadInput.value } : {}),
     };
 
     try {
@@ -220,6 +231,10 @@ export async function handleBotRoutes(
 
       addBot(botsConfigPath, 'feishu', entry as any);
       logger.info({ name, platform }, 'Bot added to config');
+      const createdTeam = leadInput.kind === 'enable' && ensureLeadTeam(ctx.agentTeamStore!, leadInput.value.team, name)
+        ? leadInput.value.team
+        : undefined;
+      if (createdTeam) logger.info({ name, team: createdTeam }, 'Lead team created for bot');
 
       let skillsWarning: string | undefined;
       if (body.installSkills) {
@@ -244,6 +259,7 @@ export async function handleBotRoutes(
         requiresRestart: true,
         message: 'Bot added. Restart the bridge to activate it.',
         ...(skillsWarning ? { skillsWarning } : {}),
+        ...(createdTeam ? { createdTeam } : {}),
       });
     } catch (err: any) {
       if (err.message?.includes('already exists')) {
@@ -275,13 +291,34 @@ export async function handleBotRoutes(
     // written into bots.json (updateBot treats ''/null as "delete this key",
     // so an unchanged secret must simply be absent from the payload).
     stripMaskedSecrets(body);
+    const leadInput = parseLeadTeamInput(body, name);
+    if (leadInput.kind === 'error') {
+      jsonResponse(res, 400, { error: leadInput.error });
+      return true;
+    }
+    if (leadInput.kind === 'enable') {
+      if (!ctx.agentTeamStore) {
+        jsonResponse(res, 503, { error: '团队库不可用，无法开启指挥模式' });
+        return true;
+      }
+      body.leadTeam = leadInput.value;
+    } else if (leadInput.kind === 'disable') {
+      body.leadTeam = '';
+    }
     const updated = updateBot(botsConfigPath, name, body);
     if (!updated) {
       jsonResponse(res, 404, { error: `Bot not found: ${name}` });
       return true;
     }
+    const createdTeam = leadInput.kind === 'enable' && ensureLeadTeam(ctx.agentTeamStore!, leadInput.value.team, name)
+      ? leadInput.value.team
+      : undefined;
+    if (createdTeam) logger.info({ name, team: createdTeam }, 'Lead team created for bot');
     logger.info({ name, updates: Object.keys(body) }, 'Bot config updated');
-    jsonResponse(res, 200, { name, updated: true, requiresRestart: true, message: 'Saved. Restart the bridge to apply.' });
+    jsonResponse(res, 200, {
+      name, updated: true, requiresRestart: true, message: 'Saved. Restart the bridge to apply.',
+      ...(createdTeam ? { createdTeam } : {}),
+    });
     return true;
   }
 

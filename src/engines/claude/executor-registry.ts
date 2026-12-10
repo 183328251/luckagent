@@ -120,8 +120,17 @@ interface PoolEntry {
   respawnAttempts: number;
   /** Wall-clock floor before the next respawn is allowed (backoff gate). */
   nextRespawnAt: number;
-  /** When the executor last became healthy (used to reset respawnAttempts). */
+  /** When the executor last became healthy (spawn, respawn or in-process restart). */
   healthySince: number;
+  /**
+   * The crash sequence now ending started after a long healthy run (≥
+   * RESPAWN_COUNTER_RESET_MS since the executor was last up), so it's a new
+   * incident rather than part of an ongoing crash loop: its terminal close
+   * gets a fresh respawn budget. Decided at the FIRST crash of the sequence —
+   * the in-process restarts in between refresh healthySince, so checking at
+   * close time (as before) could never be true.
+   */
+  freshIncident?: boolean;
 }
 
 export class ExecutorRegistry extends EventEmitter {
@@ -198,6 +207,17 @@ export class ExecutorRegistry extends EventEmitter {
           this.executors.set(chatId, existing); // bump LRU
           return respawned;
         }
+        if (this.executors.get(chatId) === existing) {
+          // Respawn failed but budget remains: the slot is re-parked with its
+          // resume target, attempt count and backoff. Falling through to a
+          // fresh create would overwrite all three (resetting the respawn cap
+          // and resuming an older session) — fail this turn instead; the next
+          // message retries the respawn after the backoff.
+          throw new Error('Claude 进程刚崩溃且暂时没能重启，请稍后再发一次');
+        }
+        // Budget exhausted (slot removed): start fresh, but still resume the
+        // latest session the crashed executor had.
+        if (existing.resumeSessionId) opts = { ...opts, resumeSessionId: existing.resumeSessionId };
       } else {
         // Unhealthy (clean close, or crashed under a different model) — drop
         // from map (will recreate below). If the slot was a parked crash, the
@@ -209,16 +229,26 @@ export class ExecutorRegistry extends EventEmitter {
       }
     }
 
-    // Make room if at capacity (LRU = first-inserted Map key)
+    // Make room if at capacity: evict the least-recently-active IDLE executor.
+    // A busy one (turn in flight, or waiting on the user's answer) is never
+    // evicted — killing it would cut a running task off mid-way. If every
+    // slot is busy we go over capacity rather than kill work; the overflow
+    // shrinks again as turns finish and idle executors time out.
     const max = this.opts.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_PER_BOT;
     while (this.executors.size >= max) {
-      const oldestKey = this.executors.keys().next().value as string | undefined;
-      if (!oldestKey) break;
-      const oldest = this.executors.get(oldestKey)!;
-      this.executors.delete(oldestKey);
-      this.opts.logger.info({ evictChatId: oldestKey, capacity: max }, 'ExecutorRegistry: LRU evicting');
-      this.emit('executor-removed', oldestKey);
-      void oldest.executor.shutdown('lru-evict');
+      const victimKey = this.pickEvictionVictim();
+      if (!victimKey) {
+        this.opts.logger.warn(
+          { chatId, poolSize: this.executors.size, capacity: max },
+          'ExecutorRegistry: pool full and every executor is busy — over capacity instead of evicting a running turn',
+        );
+        break;
+      }
+      const victim = this.executors.get(victimKey)!;
+      this.executors.delete(victimKey);
+      this.opts.logger.info({ evictChatId: victimKey, capacity: max }, 'ExecutorRegistry: LRU evicting');
+      this.emit('executor-removed', victimKey);
+      void victim.executor.shutdown('lru-evict');
     }
 
     // Create + start
@@ -241,6 +271,21 @@ export class ExecutorRegistry extends EventEmitter {
     this.opts.logger.info({ chatId, poolSize: this.executors.size }, 'ExecutorRegistry: acquired new executor');
     this.emit('executor-added', chatId);
     return executor;
+  }
+
+  /** The idle executor with the oldest activity, or undefined if all are busy. */
+  private pickEvictionVictim(): string | undefined {
+    let victim: string | undefined;
+    let oldest = Infinity;
+    for (const [key, entry] of this.executors) {
+      if (entry.executor.isBusy()) continue;
+      const at = entry.executor.getLastActivityAt();
+      if (at < oldest) {
+        oldest = at;
+        victim = key;
+      }
+    }
+    return victim;
   }
 
   /**
@@ -287,6 +332,12 @@ export class ExecutorRegistry extends EventEmitter {
       const sid = executor.getSessionId();
       if (sid) cur.resumeSessionId = sid;
       const maxRespawn = this.opts.maxRespawnAttempts ?? DEFAULT_MAX_RESPAWN_ATTEMPTS;
+      // This crash sequence began after a long healthy run: a fresh incident,
+      // not part of a crash loop — give it the full respawn budget.
+      if (cur.crashedFlagSeen && cur.respawnAttempts > 0 && cur.freshIncident) {
+        cur.respawnAttempts = 0;
+      }
+      cur.freshIncident = false;
       const crashExhausted =
         cur.executor.getState() === 'closed' &&
         // 'crashed' was emitted before this terminal close
@@ -312,7 +363,13 @@ export class ExecutorRegistry extends EventEmitter {
     // 'closed' handler can tell a crash-exhausted close from an idle/graceful one.
     executor.on('crashed', () => {
       const cur = this.executors.get(chatId);
-      if (cur && cur.executor === executor) cur.crashedFlagSeen = true;
+      if (!cur || cur.executor !== executor) return;
+      // First crash after a long healthy run opens a new incident; later
+      // crashes of the same sequence (seconds apart) keep that verdict.
+      if (!cur.crashedFlagSeen && Date.now() - cur.healthySince >= RESPAWN_COUNTER_RESET_MS) {
+        cur.freshIncident = true;
+      }
+      cur.crashedFlagSeen = true;
     });
     // The executor self-recovered a transient crash in-process (restarting →
     // ready). Clear the crash flag so a LATER clean close (idle/shutdown) is
@@ -383,6 +440,7 @@ export class ExecutorRegistry extends EventEmitter {
     entry.model = effectiveModel;
     entry.crashed = false;
     entry.crashedFlagSeen = false;
+    entry.freshIncident = false;
     const executor = this.buildExecutor(chatId, entry, opts, effectiveModel, resume);
     try {
       await executor.start();

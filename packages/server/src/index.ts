@@ -2,6 +2,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import pino from 'pino';
 import { startServer } from './server.js';
+import { resolveAppTimezone } from './timezone.js';
+
+// Pin the app timezone (host may sit in another zone). pm2 passes
+// LUCKAGENT_TIMEZONE/TZ via ecosystem.config.cjs; fall back to Asia/Shanghai.
+{
+  const r = resolveAppTimezone();
+  if (r.invalid) console.warn(`[luckagent-core] invalid timezone ${r.invalid}, falling back to ${r.timezone}`);
+  process.env.TZ = r.timezone;
+}
 
 function makeLogger() {
   const level = process.env.LOG_LEVEL || 'info';

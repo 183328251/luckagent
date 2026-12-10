@@ -2,6 +2,7 @@ import AntigravitySettings from '../components/AntigravitySettings';
 import { useEffect, useState } from 'react';
 import {
   Alert,
+  AutoComplete,
   Button,
   Collapse,
   Drawer,
@@ -20,6 +21,10 @@ import type { BotEntry, CodexModelCatalog, ModelConnectionsResponse } from '../a
 import MemberPicker from '../components/MemberPicker';
 
 const MASK_PREFIX = '••••';
+const DEFAULT_LEAD_ROLLOVER_TOKENS = 80_000;
+
+/** Lead-mode team naming convention (must match the backend's leadTeamNameFor). */
+const leadTeamNameFor = (botName: string) => `${botName.toLowerCase()}-team`;
 
 /**
  * Create/edit form for one feishuBots entry.
@@ -53,6 +58,8 @@ export default function BotFormDrawer({
   const [testing, setTesting] = useState(false);
   const [codexCatalog, setCodexCatalog] = useState<CodexModelCatalog>();
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [leadInitiallyOn, setLeadInitiallyOn] = useState(false);
+  const [teamNames, setTeamNames] = useState<string[]>([]);
   const projectsRoot = useProjectsRoot();
 
   useEffect(() => {
@@ -64,7 +71,11 @@ export default function BotFormDrawer({
     setLegacyEngine(undefined);
     setConnections(undefined);
     setConnectionError('');
+    setLeadInitiallyOn(false);
     void api.get<ModelConnectionsResponse>('/admin/api/model-connections').then(setConnections).catch(e => setConnectionError(e.message));
+    void api.get<{ teams: Array<{ name: string }> }>('/api/agent-teams')
+      .then((r) => setTeamNames((r.teams || []).map((t) => t.name)))
+      .catch(() => setTeamNames([]));
     if (editing) {
       void api.get<{ config: BotEntry; connectionChoice: string; configuredEngine?: string; defaultEngine?: string }>(`/api/bots/${encodeURIComponent(editing)}`).then((r) => {
         const cfg = r.config || {};
@@ -73,10 +84,17 @@ export default function BotFormDrawer({
         setLegacyEngine(cfg.engine);
         setDefaultEngine(r.defaultEngine || 'claude');
         setInitialEngine(r.configuredEngine || cfg.engine || r.defaultEngine || 'claude');
+        const lead = cfg.leadTeam;
+        const leadTeam = typeof lead === 'string' ? { team: lead } : lead;
+        setLeadInitiallyOn(!!leadTeam?.team);
+        const { leadTeam: _omit, ...rest } = cfg;
         form.setFieldsValue({
-          ...cfg,
+          ...rest,
           modelConnection: choice,
           groupOnlyAllowUsers: cfg.groupOnlyAllowUsers || [],
+          leadEnabled: !!leadTeam?.team,
+          leadTeamName: leadTeam?.team,
+          leadRolloverAtTokens: leadTeam?.rolloverAtTokens,
         });
       }).catch(e => message.error(e.message));
     }
@@ -96,7 +114,8 @@ export default function BotFormDrawer({
   const isEmpty = (v: unknown) =>
     v === '' || v === undefined || v === null || (Array.isArray(v) && v.length === 0);
 
-  const buildPayload = (values: Record<string, unknown>): Record<string, unknown> => {
+  const buildPayload = (formValues: Record<string, unknown>): Record<string, unknown> => {
+    const { leadEnabled, leadTeamName, leadRolloverAtTokens, ...values } = formValues;
     const payload: Record<string, unknown> = { ...values };
     if (Array.isArray(payload.groupOnlyAllowUsers)) {
       payload.groupOnlyAllowUsers = (payload.groupOnlyAllowUsers as string[])
@@ -133,6 +152,17 @@ export default function BotFormDrawer({
       payload.antigravity = { ...(payload.antigravity as Record<string, unknown> ?? {}) };
       for (const k of clearedAgy) (payload.antigravity as Record<string, unknown>)[k] = '';
     }
+    // Lead mode (set AFTER scrub: an empty team name must still mean "use the
+    // <bot>-team convention", not vanish). '' = turn it off.
+    if (leadEnabled) {
+      const team = typeof leadTeamName === 'string' ? leadTeamName.trim() : '';
+      payload.leadTeam = {
+        ...(team ? { team } : {}),
+        ...(typeof leadRolloverAtTokens === 'number' ? { rolloverAtTokens: leadRolloverAtTokens } : {}),
+      };
+    } else if (editing && leadInitiallyOn) {
+      payload.leadTeam = '';
+    }
     return payload;
   };
 
@@ -144,14 +174,18 @@ export default function BotFormDrawer({
     if (legacyCompatModel || engine === 'codex' || engine === 'antigravity') delete payload.model;
     setLoading(true);
     try {
+      let createdTeam: string | undefined;
       if (editing) {
-        await api.put(`/api/bots/${encodeURIComponent(editing)}`, payload);
+        const r = await api.put<{ createdTeam?: string }>(`/api/bots/${encodeURIComponent(editing)}`, payload);
+        createdTeam = r?.createdTeam;
         message.success('已保存，重启桥接后生效');
       } else {
-        const r = await api.post<{ skillsWarning?: string }>('/api/bots', { ...payload, platform: 'feishu', installSkills: true });
+        const r = await api.post<{ skillsWarning?: string; createdTeam?: string }>('/api/bots', { ...payload, platform: 'feishu', installSkills: true });
         if (r.skillsWarning) message.warning(r.skillsWarning, 8);
+        createdTeam = r.createdTeam;
         message.success('机器人已创建（含工作目录/技能/模板），重启桥接后生效');
       }
+      if (createdTeam) message.info(`已创建团队 ${createdTeam}（成员 worker、checker，DeepSeek）`, 6);
       onSaved();
       onClose();
     } catch (err: any) {
@@ -221,6 +255,11 @@ export default function BotFormDrawer({
   }
   const efforts = selectedCodex?.reasoningEfforts.length ? selectedCodex.reasoningEfforts : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
+  const leadEnabled = Form.useWatch('leadEnabled', form);
+  const leadTeamName = Form.useWatch('leadTeamName', form);
+  const conventionTeam = leadTeamNameFor(String(editing || botName || '<名称>'));
+  const effectiveLeadTeam = (typeof leadTeamName === 'string' && leadTeamName.trim()) || conventionTeam;
+  const leadOnNonClaude = !!leadEnabled && engine === 'deepseek';
 
   return (
     <Drawer
@@ -409,6 +448,51 @@ export default function BotFormDrawer({
                   >
                     <Switch />
                   </Form.Item>
+                </>
+              ),
+            },
+            {
+              key: 'lead',
+              forceRender: true,
+              label: '指挥模式（可选）',
+              children: (
+                <>
+                  <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
+                    开启后，这个 bot 在群里当团队指挥：把具体工作派给团队成员（DeepSeek）去做，自己只负责拆解、验收和汇报，用来省指挥模型的消耗。建议模型连接选 Claude（如「本机 Claude 登录」）。
+                  </Typography.Paragraph>
+                  <Form.Item name="leadEnabled" label="开启指挥模式" valuePropName="checked">
+                    <Switch />
+                  </Form.Item>
+                  {leadEnabled && (
+                    <>
+                      <Form.Item
+                        name="leadTeamName"
+                        label="团队"
+                        rules={[{ pattern: /^[\w.-]*$/, message: '仅限字母/数字/下划线/点/连字符' }]}
+                        extra={teamNames.includes(effectiveLeadTeam)
+                          ? `使用已有团队 ${effectiveLeadTeam}`
+                          : `团队 ${effectiveLeadTeam} 还不存在，保存时自动创建，成员 worker、checker（DeepSeek）`}
+                      >
+                        <AutoComplete
+                          allowClear
+                          placeholder={`留空 = ${conventionTeam}`}
+                          options={teamNames.map((t) => ({ value: t }))}
+                          filterOption={(input, option) => String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name="leadRolloverAtTokens"
+                        label="换会话阈值（token）"
+                        extra={`指挥上一轮上下文达到这个数就带交接摘要换新会话。留空 = ${DEFAULT_LEAD_ROLLOVER_TOKENS}，0 = 关闭`}
+                      >
+                        <InputNumber min={0} step={10000} placeholder={String(DEFAULT_LEAD_ROLLOVER_TOKENS)} style={{ width: '100%' }} />
+                      </Form.Item>
+                      {leadOnNonClaude && (
+                        <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="当前模型连接是 DeepSeek：指挥和成员都会用 DeepSeek，省不了多少。指挥模式的设计是 Claude 指挥。" />
+                      )}
+                    </>
+                  )}
+                  <Alert type="info" showIcon message="保存后需重启桥接才生效（bots.json 只在启动时读取）。" />
                 </>
               ),
             },

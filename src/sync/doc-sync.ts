@@ -50,6 +50,9 @@ export interface DocSyncConfig {
 const DEFAULT_THROTTLE_MS = 300;
 const WIKI_SPACE_NAME = 'MetaMemory';
 
+/** Blocks removed per batchDelete call. */
+const DELETE_BATCH = 500;
+
 export class DocSync {
   private client: lark.Client;
   private store: SyncStore;
@@ -162,53 +165,66 @@ export class DocSync {
 
   // --- Wiki space management ---
 
+  /**
+   * Resolve the wiki space every MetaMemory doc is synced into.
+   *
+   * Once a space has been chosen it is never silently swapped: a failed check
+   * can be a transient error (network, 429, 5xx) just as well as a deleted
+   * space, and re-pointing on a blip would copy the whole memory base into
+   * another space whose members could all read it. So a failed check aborts
+   * this sync and keeps the stored id; moving to a different space only
+   * happens when WIKI_SPACE_ID names one explicitly. A fresh install looks up
+   * the space by its exact name or creates it — never "the first space the
+   * bot happens to be in".
+   */
   private async ensureWikiSpace(): Promise<string | undefined> {
-    // Check stored space ID first
-    let spaceId = this.store.getWikiSpaceId();
-    if (spaceId) {
-      // Verify it still exists
-      try {
-        await this.client.wiki.v2.space.get({ path: { space_id: spaceId } });
-        return spaceId;
-      } catch {
-        this.logger.warn({ spaceId }, 'Stored wiki space not found, will search for one');
-        this.store.setConfig('wiki_space_id', '');
-      }
-    }
+    const configured = this.config.wikiSpaceId;
+    const stored = this.store.getWikiSpaceId();
 
-    // Use pre-configured space ID from config/env
-    if (this.config.wikiSpaceId) {
-      spaceId = this.config.wikiSpaceId;
+    if (stored) {
       try {
-        await this.client.wiki.v2.space.get({ path: { space_id: spaceId } });
-        this.store.setWikiSpaceId(spaceId);
-        this.logger.info({ spaceId }, 'Using configured wiki space');
-        return spaceId;
+        await this.client.wiki.v2.space.get({ path: { space_id: stored } });
+        return stored;
       } catch (err: any) {
-        this.logger.error({ spaceId, err: err.msg || err.message }, 'Configured WIKI_SPACE_ID is invalid or bot is not a member');
+        if (!configured || configured === stored) {
+          this.logger.error(
+            { spaceId: stored, err: err?.msg || err?.message, code: err?.code },
+            'Could not verify the stored wiki space — skipping this sync (kept the stored space; if it was deleted, set WIKI_SPACE_ID to the new space)',
+          );
+          return undefined;
+        }
+        this.logger.warn({ spaceId: stored, configured, err: err?.msg || err?.message }, 'Stored wiki space failed verification; trying WIKI_SPACE_ID');
       }
     }
 
-    // Try to find existing space by name (bot must be a member)
+    // Explicitly configured space (also the way to move to a new space).
+    if (configured) {
+      try {
+        await this.client.wiki.v2.space.get({ path: { space_id: configured } });
+        this.store.setWikiSpaceId(configured);
+        this.logger.info({ spaceId: configured }, 'Using configured wiki space');
+        return configured;
+      } catch (err: any) {
+        this.logger.error({ spaceId: configured, err: err?.msg || err?.message, code: err?.code }, 'Configured WIKI_SPACE_ID is invalid or bot is not a member — skipping this sync');
+        return undefined;
+      }
+    }
+
+    // First run without WIKI_SPACE_ID: a space with exactly our name (bot must be a member).
     try {
       const resp = await this.client.wiki.v2.space.list({ params: { page_size: 50 } });
       const spaces = (resp.data as any)?.items || [];
       const existing = spaces.find((s: any) => s.name === this.wikiSpaceName);
       if (existing) {
-        spaceId = existing.space_id;
-        this.store.setWikiSpaceId(spaceId!);
+        const spaceId = existing.space_id as string;
+        this.store.setWikiSpaceId(spaceId);
         this.logger.info({ spaceId }, 'Found existing wiki space');
         return spaceId;
       }
-      // If spaces exist but none match, use the first one
-      if (spaces.length > 0) {
-        spaceId = spaces[0].space_id;
-        this.store.setWikiSpaceId(spaceId!);
-        this.logger.info({ spaceId, name: spaces[0].name }, 'Using first available wiki space');
-        return spaceId;
-      }
     } catch (err: any) {
-      this.logger.warn({ err: err.msg || err.message }, 'Failed to list wiki spaces');
+      // Can't tell whether our space exists — don't create a duplicate on a blip.
+      this.logger.warn({ err: err?.msg || err?.message }, 'Failed to list wiki spaces — skipping this sync');
+      return undefined;
     }
 
     // Try to create new space (requires user_access_token; may fail for bot apps)
@@ -219,7 +235,7 @@ export class DocSync {
           description: 'Auto-synced knowledge base from MetaMemory',
         },
       });
-      spaceId = (resp.data as any)?.space?.space_id;
+      const spaceId = (resp.data as any)?.space?.space_id as string | undefined;
       if (spaceId) {
         this.store.setWikiSpaceId(spaceId);
         this.logger.info({ spaceId }, 'Created new wiki space');
@@ -325,7 +341,7 @@ export class DocSync {
     // Filter to only root-folder docs to avoid double-traversal with child folders.
     const folderId = isRoot ? undefined : node.id;
     try {
-      const docs = await this.memoryClient.listDocuments(folderId, 200);
+      const docs = await this.memoryClient.listAllDocuments(folderId);
       const parentNodeToken = this.resolveFolderNodeToken(node.id);
 
       for (const docSummary of docs) {
@@ -458,35 +474,43 @@ export class DocSync {
   }
 
   private async updateDocumentContent(feishuDocId: string, doc: FullDocument): Promise<void> {
-    // Delete existing blocks first, then rewrite
-    try {
-      // Get existing blocks
-      const resp = await this.client.docx.v1.documentBlockChildren.get({
+    // Clear ALL existing top-level blocks, then rewrite. Any failure aborts
+    // the update (the caller records an error and the next sync retries):
+    // writing on top of a half-cleared page duplicated content.
+    const total = await this.countTopLevelBlocks(feishuDocId);
+    let remaining = total;
+    while (remaining > 0) {
+      const n = Math.min(remaining, DELETE_BATCH);
+      await this.client.docx.v1.documentBlockChildren.batchDelete({
         path: { document_id: feishuDocId, block_id: feishuDocId },
-        params: { page_size: 500 },
+        data: { start_index: 0, end_index: n },
       });
-      const children = (resp.data as any)?.items || [];
-
-      // Delete all existing child blocks
-      if (children.length > 0) {
-        const blockIds = children.map((b: any) => b.block_id).filter(Boolean);
-        if (blockIds.length > 0) {
-          await this.client.docx.v1.documentBlockChildren.batchDelete({
-            path: { document_id: feishuDocId, block_id: feishuDocId },
-            data: {
-              start_index: 0,
-              end_index: blockIds.length,
-            },
-          });
-          await this.throttle();
-        }
-      }
-    } catch (err: any) {
-      this.logger.warn({ err: err.msg || err.message, docId: feishuDocId }, 'Failed to clear old blocks, will try writing anyway');
+      remaining -= n;
+      await this.throttle();
+    }
+    const left = await this.countTopLevelBlocks(feishuDocId);
+    if (left > 0) {
+      throw new Error(`could not clear the wiki page before rewriting (${left} of ${total} blocks left)`);
     }
 
-    // Write new content
     await this.writeDocumentContent(feishuDocId, doc);
+  }
+
+  /** Number of direct children of the page block, across every result page. */
+  private async countTopLevelBlocks(feishuDocId: string): Promise<number> {
+    let count = 0;
+    let pageToken: string | undefined;
+    for (let guard = 0; guard < 200; guard++) {
+      const resp = await this.client.docx.v1.documentBlockChildren.get({
+        path: { document_id: feishuDocId, block_id: feishuDocId },
+        params: { page_size: 500, ...(pageToken ? { page_token: pageToken } : {}) },
+      });
+      const data = (resp as any)?.data ?? {};
+      count += (data.items ?? []).length;
+      if (!data.has_more || !data.page_token) return count;
+      pageToken = data.page_token;
+    }
+    return count;
   }
 
   private buildDocumentMarkdown(doc: FullDocument): string {
@@ -525,10 +549,13 @@ export class DocSync {
           // Note: We don't delete the wiki page itself to avoid data loss.
           // The orphaned page can be manually cleaned up.
         }
-      } catch {
-        // If we can't fetch, assume it's deleted
-        this.store.deleteDocMapping(mapping.memoryDocId);
-        if (result) result.deleted++;
+      } catch (err) {
+        // Couldn't ask (network / 5xx / auth): NOT evidence of deletion.
+        // Keep every mapping and stop — dropping them made the next sync
+        // recreate every wiki page as a duplicate.
+        this.logger.warn({ err, doc: mapping.memoryPath }, 'Sync cleanup: memory service unavailable — kept mappings, cleanup skipped');
+        if (result) result.errors.push(`cleanup skipped: ${(err as Error).message}`);
+        return;
       }
     }
   }

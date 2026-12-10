@@ -2,8 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-// Isolate persistence exactly as the one-time scheduler tests do. Never
-// delete/restore the running service's real scheduled-tasks.json in a test.
+
+// Isolate the persist file BEFORE importing the scheduler (PERSIST_FILE is
+// resolved at import time). Without this the suite read/rewrote the live
+// ~/.luckagent/scheduled-tasks.json while a production bridge may be writing it.
 process.env.SESSION_STORE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'task-scheduler-recurring-'));
 const { TaskScheduler } = await import('../src/scheduler/task-scheduler.js');
 import type { BotRegistry } from '../src/api/bot-registry.js';
@@ -23,7 +25,7 @@ vi.mock('../src/scheduler/cron-utils.js', () => ({
 import { nextCronOccurrence } from '../src/scheduler/cron-utils.js';
 const mockNextCron = vi.mocked(nextCronOccurrence);
 
-const PERSIST_DIR = process.env.SESSION_STORE_DIR;
+const PERSIST_DIR = process.env.SESSION_STORE_DIR!;
 const PERSIST_FILE = path.join(PERSIST_DIR, 'scheduled-tasks.json');
 
 function createMockLogger(): Logger {
@@ -36,10 +38,13 @@ function createMockLogger(): Logger {
   } as unknown as Logger;
 }
 
-function createMockRegistry(botExists = true, isBusy = false): BotRegistry {
+function createMockRegistry(botExists = true): BotRegistry {
   const mockBridge = {
-    isBusy: vi.fn().mockReturnValue(isBusy),
-    executeApiTask: vi.fn().mockResolvedValue({ success: true }),
+    enqueueScheduledTask: vi.fn(async (_opts: unknown, q: { onStart?: () => void }) => {
+      q.onStart?.();
+      return { success: true, responseText: '' };
+    }),
+    cancelScheduledTask: vi.fn().mockReturnValue(false),
   };
   const mockSender = {
     sendTextNotice: vi.fn().mockResolvedValue(undefined),
@@ -199,6 +204,49 @@ describe('TaskScheduler - Recurring Tasks', () => {
     scheduler.destroy();
   });
 
+  it('rejects UTC-offset / GMT±N timezones on create (sign-inversion trap)', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    for (const tz of ['+08:00', '-0500', 'GMT+8', 'UTC+8', 'Not/AZone']) {
+      expect(() => scheduler.scheduleRecurring({
+        botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 8 * * *', timezone: tz,
+      })).toThrow('Invalid timezone');
+    }
+    expect(scheduler.listRecurringTasks()).toHaveLength(0);
+    scheduler.destroy();
+  });
+
+  it('canonicalises timezone case on create', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    const r = scheduler.scheduleRecurring({
+      botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 8 * * *', timezone: 'america/new_york',
+    });
+    expect(r.timezone).toBe('America/New_York');
+    scheduler.destroy();
+  });
+
+  it('rejects an invalid timezone on update without mutating the task', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    const r = scheduler.scheduleRecurring({
+      botName: 'b', chatId: 'c', prompt: 'old', cronExpr: '0 8 * * *', timezone: 'Asia/Tokyo',
+    });
+    expect(() => scheduler.updateRecurring(r.id, { prompt: 'new', timezone: '+08:00' }))
+      .toThrow('Invalid timezone');
+    const after = scheduler.getRecurringTask(r.id)!;
+    expect(after.timezone).toBe('Asia/Tokyo');
+    expect(after.prompt).toBe('old');
+    scheduler.destroy();
+  });
+
+  it('treats a blank timezone on update as unchanged', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    const r = scheduler.scheduleRecurring({
+      botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 8 * * *', timezone: 'Asia/Tokyo',
+    });
+    expect(scheduler.updateRecurring(r.id, { timezone: '' })?.timezone).toBe('Asia/Tokyo');
+    expect(scheduler.updateRecurring(r.id, { timezone: 'europe/london' })?.timezone).toBe('Europe/London');
+    scheduler.destroy();
+  });
+
   it('rejects updating with invalid cron', () => {
     const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
     const recurring = scheduler.scheduleRecurring({
@@ -234,12 +282,13 @@ describe('TaskScheduler - Recurring Tasks', () => {
     // The recurring task should have fired: check the bridge was called
     const bot = (registry.get as ReturnType<typeof vi.fn>).mock.results[0]?.value;
     if (bot) {
-      expect(bot.bridge.executeApiTask).toHaveBeenCalledWith(
+      expect(bot.bridge.enqueueScheduledTask).toHaveBeenCalledWith(
         expect.objectContaining({
           prompt: 'Do work',
           chatId: 'chat1',
           userId: 'scheduler',
         }),
+        expect.objectContaining({ taskId: expect.any(String) }),
       );
     }
 
@@ -274,6 +323,46 @@ describe('TaskScheduler - Recurring Tasks', () => {
     scheduler2.destroy();
   });
 
+  it('an occurrence still queued at restart is resumed (newest only), not silently dropped', async () => {
+    fs.mkdirSync(PERSIST_DIR, { recursive: true });
+    const now = Date.now();
+    const recurring = { id: 'r1', botName: 'b', chatId: 'c', prompt: '日报', cronExpr: '0 9 * * *', timezone: 'Asia/Shanghai',
+      sendCards: true, status: 'active', createdAt: now - 86_400_000, nextExecuteAt: now + 3_600_000, currentChildId: 'child-new' };
+    const child = (id: string, at: number, status: string) => ({ id, botName: 'b', chatId: 'c', prompt: '日报', executeAt: at,
+      sendCards: true, status, createdAt: at, retryCount: 0, parentRecurringId: 'r1', waitingSince: at });
+    fs.writeFileSync(PERSIST_FILE, JSON.stringify({
+      tasks: [child('child-old', now - 7_200_000, 'waiting'), child('child-new', now - 600_000, 'waiting')],
+      recurringTasks: [recurring],
+    }));
+    const registry = createMockRegistry();
+    const logger = createMockLogger();
+    const scheduler = new TaskScheduler(registry, logger);
+    await vi.advanceTimersByTimeAsync(1);
+    const enqueue = (registry.get('b') as any).bridge.enqueueScheduledTask;
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    const resumed = vi.mocked(logger.info).mock.calls
+      .filter((c: any[]) => /queued at restart/.test(String(c[1])))
+      .map((c: any[]) => c[0].childId);
+    expect(resumed).toEqual(['child-new']);
+    scheduler.destroy();
+  });
+
+  it('a queued occurrence of a paused recurring task is not resumed', async () => {
+    fs.mkdirSync(PERSIST_DIR, { recursive: true });
+    const now = Date.now();
+    fs.writeFileSync(PERSIST_FILE, JSON.stringify({
+      tasks: [{ id: 'ch', botName: 'b', chatId: 'c', prompt: 'p', executeAt: now - 1000, sendCards: true, status: 'waiting',
+        createdAt: now, retryCount: 0, parentRecurringId: 'r2' }],
+      recurringTasks: [{ id: 'r2', botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 9 * * *', timezone: 'Asia/Shanghai',
+        sendCards: true, status: 'paused', createdAt: now }],
+    }));
+    const registry = createMockRegistry();
+    const scheduler = new TaskScheduler(registry, createMockLogger());
+    await vi.advanceTimersByTimeAsync(1);
+    expect((registry.get('b') as any).bridge.enqueueScheduledTask).not.toHaveBeenCalled();
+    scheduler.destroy();
+  });
+
   it('backward-compatible: loads old array format persist file', () => {
     // Write old-format persist file (plain array)
     fs.mkdirSync(PERSIST_DIR, { recursive: true });
@@ -302,6 +391,40 @@ describe('TaskScheduler - Recurring Tasks', () => {
     expect(scheduler.listRecurringTasks()).toHaveLength(0);
 
     scheduler.destroy();
+  });
+
+  it('an unreadable task file is backed up before anything can overwrite it', () => {
+    for (const f of fs.readdirSync(PERSIST_DIR)) if (f.includes('.corrupt-')) fs.unlinkSync(path.join(PERSIST_DIR, f));
+    const broken = '{"tasks": [], "recurringTasks": [ {"id": "r1", "cronExpr": "0 9 * * *"'; // hand-edit gone wrong
+    fs.writeFileSync(PERSIST_FILE, broken);
+    const logger = createMockLogger();
+    const scheduler = new TaskScheduler(createMockRegistry(), logger);
+    expect(scheduler.listRecurringTasks()).toHaveLength(0);
+    // A later save rewrites the main file — the original survives in the backup.
+    scheduler.scheduleTask({ botName: 'b', chatId: 'c', prompt: 'p', delaySeconds: 60 });
+    const backups = fs.readdirSync(PERSIST_DIR).filter((f) => f.startsWith('scheduled-tasks.json.corrupt-'));
+    expect(backups).toHaveLength(1);
+    expect(fs.readFileSync(path.join(PERSIST_DIR, backups[0]), 'utf-8')).toBe(broken);
+    expect(logger.error).toHaveBeenCalled();
+    scheduler.destroy();
+    for (const f of backups) fs.unlinkSync(path.join(PERSIST_DIR, f));
+  });
+
+  it('one recurring task that fails to reschedule does not drop it or the ones after it', () => {
+    const registry = createMockRegistry();
+    const scheduler1 = new TaskScheduler(registry, createMockLogger());
+    const bad = scheduler1.scheduleRecurring({ botName: 'b', chatId: 'c', prompt: 'bad', cronExpr: '0 8 * * *' });
+    const good = scheduler1.scheduleRecurring({ botName: 'b', chatId: 'c', prompt: 'good', cronExpr: '0 9 * * *' });
+    scheduler1.destroy();
+
+    mockNextCron.mockImplementationOnce(() => { throw new Error('Invalid timezone'); });
+    const scheduler2 = new TaskScheduler(registry, createMockLogger());
+    expect(scheduler2.listRecurringTasks().map((r) => r.id).sort()).toEqual([bad.id, good.id].sort());
+    // …and a save keeps both in the file.
+    scheduler2.scheduleTask({ botName: 'b', chatId: 'c', prompt: 'p', delaySeconds: 60 });
+    const persisted = JSON.parse(fs.readFileSync(PERSIST_FILE, 'utf-8'));
+    expect(persisted.recurringTasks.map((r: { id: string }) => r.id).sort()).toEqual([bad.id, good.id].sort());
+    scheduler2.destroy();
   });
 
   it('does not restore cancelled recurring tasks', () => {

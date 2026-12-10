@@ -105,6 +105,14 @@ luckagent logs -n 200     # 先回放最近 200 行
 
 文件位置：`<安装目录>/logs/{out,error,core-out,core-error}.log`。管理台「运行日志」页可在浏览器 tail bridge 的两个文件。
 
+## 时间差了几个小时 / 「今天」的统计不对
+
+所有时间按全局时区 `LUCKAGENT_TIMEZONE`（默认 `Asia/Shanghai`）计算，与本机系统时区无关。先跑 `luckagent doctor`，看 `app_timezone` 一项显示的时区对不对：
+
+- **时区不对**：在 `.env` 里设 `LUCKAGENT_TIMEZONE=Asia/Shanghai`（IANA 名称，不要写 `GMT+8`、`UTC+8` 或 `+08:00`——这些写法会被拒绝并回退到 `Asia/Shanghai`），再执行 `luckagent restart --all`；
+- **只有日志行开头的时间不对**：这个时间由 pm2 守护进程按它自己的时区生成。开机自启（launchd）或在普通终端里直接敲 `pm2 ls` 拉起的守护进程会落在本机时区。`luckagent doctor` 的 `pm2_daemon_timezone` 一项会报出来；`luckagent start` / `restart --all` / `update` 检测到不一致会自动重启守护进程（先 `pm2 save` 再 `resurrect`，其他 pm2 应用一并恢复；会中断正在运行的 bot 会话），并把 `TZ` 写进 pm2 的 launchd 开机配置，下次开机就是对的。单独 `restart`（只重启 bridge 或 core）只提示不处理；
+- **管理台时间不对**：管理台按服务器的全局时区显示，不跟浏览器所在时区，页头会注明当前时区。升级后刷新已打开的页面。
+
 ## 管理台打不开或登录失败
 
 | 症状 | 原因与处置 |
@@ -112,7 +120,7 @@ luckagent logs -n 200     # 先回放最近 200 行
 | 连不上 / 拒绝连接 | 桥接没在跑：`luckagent status` 看进程，`luckagent start` 拉起 |
 | 打开了但登录报 401 | 口令错：登录用的是 `.env` 里的 `API_SECRET` 原文 |
 | 一直 429 | 触发限流：鉴权连续失败超过 10 次会锁定约 1 分钟，稍等重试（别用脚本爆破自己）；点重启后 30 秒内再点也会 429，属防抖 |
-| 本机能开、远程打不开 | 默认只绑 `127.0.0.1`，这是特性不是 bug。远程访问用 `ssh -L 9100:127.0.0.1:9100 you@server` 端口转发；真要暴露公网请读[安全说明](admin-console.md#安全说明) |
+| 本机能开、远程打不开 | 默认只绑 `127.0.0.1`，这是特性不是 bug。远程访问用 `tailscale serve --bg 9100` 或 `ssh -L 9100:127.0.0.1:9100 you@server` 端口转发（见[远程访问](admin-console.md#远程访问)）；真要暴露公网请读[安全说明](admin-console.md#安全说明) |
 | 页面开了但数据全空 | 浏览器里存的口令过期/错误，登出重登；或看 `/api/health` 是否正常 |
 
 ## npm 装依赖报 EACCES（缓存被 sudo 污染）
@@ -137,6 +145,14 @@ sudo chown -R "$(whoami)" ~/.npm
 ## 卡片空白（任务跑了，卡片里没有内容）
 
 多半是 bot 的工作目录路径含 `.`、空格、`_`、`~` 或中文。Claude Code 会把这些字符都换成 `-` 来命名会话目录，v0.7.17 之前桥接只换了 `/`，于是盯着一个不存在的会话文件。`luckagent update` 升级到 v0.7.17 及以后即可，无需迁移数据。
+
+**PTY 后端（本机 Claude 登录）的 bot 每轮都回空**：如果 pm2 是在某个 Claude Code 会话里启动的（比如在 Claude Code 里跑过 `pm2 start` / `luckagent start`），桥接进程会一直带着那个会话的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_CHILD_*` 等环境变量，之后 `restart` 也会沿用。v0.7.39 之前，PTY 起的 `claude` 会因此把自己当成那个（早已结束的）会话的子会话，不在 `~/.claude/projects/<工作目录>/` 写会话文件，桥接读不到回复。确认方法：
+
+```bash
+pm2 env 0 | grep -E '^CLAUDE_CODE_(SESSION_ID|CHILD)'   # 有输出就是这个原因
+```
+
+`luckagent update` 升级到 v0.7.39 及以后即可。想顺手清掉残留变量，在普通终端（不要在 Claude Code 里）执行 `pm2 restart luckagent-bridge --update-env`。走 SDK 后端的 bot（DeepSeek 等）不受影响。
 
 ## 生图失败 / bot 说没有生图能力
 
@@ -232,9 +248,9 @@ df -h /System/Volumes/Data
 du -xhd1 ~ | sort -hr | head
 ```
 
-- **`~/.codex` 很大**（v0.7.29 及更早）：生图每次都会把带图片的会话写进 `~/.codex/sessions` 和 `thread_history_1.sqlite`。升级到 v0.7.30 后不再写；旧记录可以清——会话文件里 `"originator":"codex_exec"` 的都是生图留下的，可以删，`codex-tui` 是你手动开的 Codex 会话，按需保留；删 `thread_history_1.sqlite` 前先 `codex app-server daemon stop`，删完再 `start`。也可以直接用「清理归档」里的「Codex 生图会话」规则。
+- **`~/.codex` 很大**（v0.7.29 及更早）：生图每次都会把带图片的会话写进 `~/.codex/sessions` 和 `thread_history_1.sqlite`。升级到 v0.7.30 后不再写；旧记录可以清——会话文件里 `"originator":"codex_exec"` 的都是生图留下的，可以删，`codex-tui` 是你手动开的 Codex 会话，按需保留；删 `thread_history_1.sqlite` 前先 `codex app-server daemon stop`，删完再 `start`。
 - **`~/projects` 很大**：用管理台「清理归档」——先填归档目录、点「预览全部」看会处理哪些，再「立即执行」或打开定时；建议同时开「异常提醒」，可用空间低于提醒线时私聊或发群提醒。
-- **清理后空间没变**：「移到废纸篓」的规则要清空废纸篓才释放；执行记录里若有「没有废纸篓权限」，到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」给 node 授权后重跑。
+- **清理后空间没变**：「移到回收站」的文件要等保留期满（默认 7 天，设置里「回收站保留」）被彻底删除后才释放，急用可以手动删掉 `~/.luckagent/housekeeping/回收站/` 里的旧批次（删了就不能在管理台恢复）。
 - **归档规则被跳过**：归档目录所在的硬盘没接上（执行记录和异常提醒都会写明）。
 
 ## bot 好像忘了以前记住的事
@@ -245,6 +261,26 @@ du -xhd1 ~ | sort -hr | head
 - **记忆在、索引里没有**：「明细」里筛「未入索引」。会话开头自动加载的只有索引，不在索引里的记忆只有 bot 主动去查时才可能用上，需要的话补进 `MEMORY.md`；
 - **想确认 bot 到底记没记过某件事**：「明细」搜索框会全文检索所有 bot 的记忆正文。
 - **记忆在、bot 却从来不读**：看「召回」列（v0.7.27 起）——「从未召回」或 30 天未召回的记忆多半是钩子写得不具体、或与别的记忆重复，改写钩子或合并。
+
+## bot 说「记忆库不可外发」/ 命令被拦下
+
+这是记忆库出站闸门（[设计笔记 U](design-notes.md)）在 Bash 调用前拦下了一条命令：判断为把本地记忆或会话记录拷贝、打包、重定向到记忆目录以外，或经 lark-cli / 网络工具 / 共享记忆库外传。读记忆、往记忆里写、同一条命令里另一段读记忆都不拦。
+
+每次拦截的完整命令写在 `<安装目录>/logs/memory-guard-denials.jsonl`，一行一条，含时间、bot、chatId、工作目录和命中的规则 `rule`：
+
+```bash
+tail -n 20 logs/memory-guard-denials.jsonl
+```
+
+| `rule` | 含义 | 处置 |
+|---|---|---|
+| `copy-out` / `archive` / `tee-out` / `find-exec` / `xargs` | 记忆作为源被拷贝、打包或交给外传工具 | 按设计拦截。确实要迁移记忆，请由管理员在主机上操作 |
+| `lark-arg` / `lark-pipe` / `net-arg` / `net-pipe` / `central-write` | 记忆内容进入 lark-cli、curl 等工具的参数或管道，或写进共享记忆库 | 按设计拦截 |
+| `archive-upload` | lark-cli 直传压缩包 | 把文件放进本轮的发送目录，由桥接检查后发送 |
+| `redirect-out` / `script-api` | 记忆内容被写到记忆目录以外，或交给带打包 / 上传 API 的脚本 | 多数是 bot 在整理自己的数据：让它把结果写回记忆目录，或拆成两条命令 |
+| `legacy-fallback` | 命令写法太复杂、无法解析，按旧规则保守拦截 | 让 bot 把命令拆简单一点 |
+
+如果你认为某条是误拦，把这一行日志附在 issue 里反馈。被拦的命令不会执行，所以不会出现只执行了一半的情况。
 
 ## 还没解决？
 

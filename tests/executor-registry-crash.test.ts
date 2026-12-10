@@ -19,6 +19,7 @@ vi.mock('../src/engines/claude/persistent-executor.js', async () => {
     getSessionId() { return this.sessionId; }
     getLastActivityAt() { return Date.now(); }
     hasActiveTurn() { return false; }
+    isBusy() { return false; }
     async start() { this.state = 'ready'; }
     async shutdown() { this.state = 'closed'; this.emit('closed'); }
     constructor() { super(); mockInstances.push(this); }
@@ -56,6 +57,7 @@ class FakeExecutor extends EventEmitter {
   getSessionId() { return this.sessionId; }
   getLastActivityAt() { return Date.now(); }
   hasActiveTurn() { return false; }
+  isBusy() { return false; }
   async start() { this.state = 'ready'; }
   async shutdown() { this.state = 'closed'; this.emit('closed'); }
   /** Simulate the executor exhausting its restart budget and dying. */
@@ -293,3 +295,74 @@ function attachRegistryListeners(registry: any, chatId: string, executor: FakeEx
     if (sid) cur.resumeSessionId = sid;
   });
 }
+
+describe('ExecutorRegistry respawn counter reset (RESPAWN_COUNTER_RESET_MS)', () => {
+  // A crash after ≥5 min of healthy running is a new incident, not a crash
+  // loop: the slot gets the full respawn budget back instead of being dropped.
+  function wired(respawnAttempts: number, healthyForMs: number) {
+    mockInstances.length = 0;
+    const registry = new ExecutorRegistry({ logger: mockLogger, maxRespawnAttempts: 3 }) as any;
+    const opts = { cwd: '/tmp' };
+    const entry: any = {
+      executor: undefined, chatId: 'chat-reset', model: undefined, acquireOpts: opts,
+      crashed: false, resumeSessionId: undefined, respawnAttempts,
+      nextRespawnAt: 0, healthySince: Date.now() - healthyForMs,
+    };
+    const exec = registry.buildExecutor('chat-reset', entry, opts, undefined, undefined);
+    entry.executor = exec;
+    registry.executors.set('chat-reset', entry);
+    const removed: string[] = [];
+    registry.on('executor-removed', (c: string) => removed.push(c));
+    const crash = () => { exec.emit('crashed', new Error('boom')); exec.state = 'closed'; exec.emit('closed'); };
+    return { registry, entry, removed, crash };
+  }
+
+  it('budget spent but healthy for 6 min: counter resets and the slot is parked for respawn', () => {
+    const { registry, entry, removed, crash } = wired(3, 6 * 60 * 1000);
+    crash();
+    expect(entry.respawnAttempts).toBe(0);
+    expect(entry.crashed).toBe(true);
+    expect(registry.executors.has('chat-reset')).toBe(true);
+    expect(removed).toEqual([]);
+  });
+
+  it('realistic sequence: long healthy run, then in-process restarts that all crash — still a fresh incident', () => {
+    // The executor's own restart loop sits between the first crash and the
+    // terminal close; each restart emits 'restarted' and refreshes
+    // healthySince. The verdict must come from the FIRST crash.
+    const { registry, entry, removed } = wired(3, 6 * 60 * 1000);
+    const exec = entry.executor;
+    exec.emit('crashed', new Error('claude exited'));   // after 6 healthy minutes
+    exec.emit('restarted', 'sid');                      // in-process restart #1
+    exec.emit('crashed', new Error('claude exited'));   // dies again right away
+    exec.emit('restarted', 'sid');                      // in-process restart #2
+    exec.emit('crashed', new Error('claude exited'));
+    exec.state = 'closed';                              // restart budget spent
+    exec.emit('closed');
+    expect(entry.respawnAttempts).toBe(0);
+    expect(entry.crashed).toBe(true);
+    expect(registry.executors.has('chat-reset')).toBe(true);
+    expect(removed).toEqual([]);
+  });
+
+  it('crash loop right after a respawn (first crash after 10 s) keeps the spent budget', () => {
+    const { registry, entry, removed } = wired(3, 10 * 1000);
+    const exec = entry.executor;
+    exec.emit('crashed', new Error('x'));
+    exec.emit('restarted', 'sid');
+    exec.emit('crashed', new Error('x'));
+    exec.state = 'closed';
+    exec.emit('closed');
+    expect(entry.respawnAttempts).toBe(3);
+    expect(registry.executors.has('chat-reset')).toBe(false);
+    expect(removed).toEqual(['chat-reset']);
+  });
+
+  it('budget spent and crashed again within 1 min: still a crash loop, slot removed', () => {
+    const { registry, entry, removed, crash } = wired(3, 60 * 1000);
+    crash();
+    expect(entry.respawnAttempts).toBe(3);
+    expect(registry.executors.has('chat-reset')).toBe(false);
+    expect(removed).toEqual(['chat-reset']);
+  });
+});

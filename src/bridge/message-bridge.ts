@@ -48,6 +48,7 @@ import {
   IDLE_TIMEOUT_MS,
   IDLE_TIMEOUT_MESSAGE,
   MAX_QUEUE_SIZE,
+  MAX_SCHEDULED_QUEUE_SIZE,
   SPONTANEOUS_COALESCE_MS,
   TASK_TIMEOUT_MESSAGE,
 } from './bridge-constants.js';
@@ -55,9 +56,11 @@ import { isContextOverflowError, isStaleSessionError } from './error-classifiers
 import { sendFinalCardWithRetry, sendPlanContent } from './final-delivery.js';
 import { isDefaultMediaText, mergeBatchMessages, mergeBatchWithText, mergeSameSenderMessages, type PendingBatch } from './media-batch.js';
 import { sendCompletionNotice } from './notification-policy.js';
+import { attachmentSavePath } from '../utils/attachment-path.js';
 import { SlashPickerController } from './slash-picker-controller.js';
 import { extractSpontaneousSnippet, formatSpontaneousCardBody } from './spontaneous-activity.js';
 import type { AgentTeamStore } from '../agent-teams/team-store.js';
+import { buildLeadModePrompt, isTeamMemberChat, leadRolloverThreshold, memberRolloverThreshold, type LeadRosterMember } from '../agent-teams/lead-mode.js';
 import { buildAgentTeamCardSnapshot } from '../agent-teams/card-snapshot.js';
 
 export { isContextOverflowError, isStaleSessionError } from './error-classifiers.js';
@@ -73,6 +76,12 @@ const QUESTION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes for user to answer
 /** How long a new turn waits for an aborting turn to drain (> the executor's 8 s drain cap). */
 const TURN_SLOT_WAIT_MS = 10_000;
 const TURN_SLOT_POLL_MS = 100;
+/** [design-note X] How often a lead bot's running card re-renders the team snapshot. */
+const DEFAULT_LEAD_PROGRESS_REFRESH_MS = 8_000;
+function leadProgressRefreshMs(): number {
+  const v = Number(process.env.LUCKAGENT_LEAD_PROGRESS_REFRESH_MS);
+  return Number.isFinite(v) && v >= 20 ? v : DEFAULT_LEAD_PROGRESS_REFRESH_MS;
+}
 /**
  * Window during which a freshly-resolved between-turn question card is reused
  * (updated in place) for the next sub-question of the same AskUserQuestion
@@ -167,6 +176,52 @@ export interface ApiTaskResult {
   error?: string;
 }
 
+/** Why a scheduled task never started (it stayed in the chat queue and was removed). */
+export type ScheduledWaitError = 'wait_timeout' | 'queue_full' | 'cancelled';
+
+export interface ScheduledRunResult extends ApiTaskResult {
+  /** Set only when the task never started; absent once it actually ran. */
+  waitError?: ScheduledWaitError;
+  /** Items (queued + running) ahead of this task when it gave up waiting. */
+  aheadCount?: number;
+}
+
+export interface ScheduledEnqueueOptions {
+  /** Scheduler task id — used by cancelScheduledTask to find the queue item. */
+  taskId: string;
+  /** Give up (waitError 'wait_timeout') if the task has not started within this many ms. */
+  maxWaitMs: number;
+  /** Fired synchronously the moment the task is admitted and starts executing. */
+  onStart?: () => void;
+}
+
+/**
+ * [design-note W] One slot in a chat's FIFO. User messages and scheduled tasks share a single
+ * queue so "whoever arrived first runs first" falls out of insertion order —
+ * no timestamp comparison across two queues (Feishu createTime is optional,
+ * coalesced messages blur it, and clocks differ).
+ */
+type QueueItem =
+  | { kind: 'message'; msg: IncomingMessage }
+  | {
+      kind: 'scheduled';
+      taskId: string;
+      options: ApiTaskOptions;
+      enqueuedAt: number;
+      timer?: ReturnType<typeof setTimeout>;
+      onStart?: () => void;
+      resolve: (r: ScheduledRunResult) => void;
+    };
+
+type ScheduledQueueItem = Extract<QueueItem, { kind: 'scheduled' }>;
+
+function countQueuedMessages(queue: QueueItem[]): number {
+  return queue.filter((i) => i.kind === 'message').length;
+}
+
+/** Node clamps setTimeout delays above 2^31-1 ms to 1 ms — cap explicitly. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 export interface ActivityEventData {
   type: 'task_started' | 'task_completed' | 'task_failed';
   botName: string;
@@ -226,7 +281,7 @@ export class MessageBridge {
   //    覆盖它，导致选择卡 @ 错人。2026-07-20 某客户群实测：甲的任务弹选择卡却 @ 到了乙
   //    （乙在任务进行中插了句话，把「最后发言人」覆盖成了他）。
   private lastTaskRequester = new Map<string, { userId: string; chatType: string }>();
-  private messageQueues = new Map<string, IncomingMessage[]>(); // per-chatId message queue
+  private messageQueues = new Map<string, QueueItem[]>(); // per-chatId FIFO: user messages + scheduled tasks
   private pendingBatches = new Map<string, PendingBatch>(); // media debounce batches
   /**
    * Stage 2 — persistent executor pool. Lazy-created on first acquire when
@@ -257,8 +312,11 @@ export class MessageBridge {
    */
   private continuationTasks = new Map<string, {
     abortController: AbortController;
+    /** '' until the card is sent — the entry is registered first so the chat counts as busy at once. */
     cardMessageId: string;
     turnId: string;
+    /** Ends the continuation's stream (interrupts the burst) — used by /stop. */
+    finish: () => void;
   }>();
   /**
    * AskUserQuestion calls that fired between turns (no activeTurn in the
@@ -333,6 +391,8 @@ export class MessageBridge {
       (chatId, reason) => this.releaseChatExecutor(chatId, reason),
       (chatId) => this.listSessionsForChat(chatId),
       (chatId, sessionId) => this.applyResume(chatId, sessionId),
+      (chatId) => this.scheduledQueueCount(chatId),
+      (chatId) => this.stopChatTask(chatId),
       (msg) => this.handleCodexCommand(msg),
     );
 
@@ -599,6 +659,24 @@ export class MessageBridge {
     this.agentTeamStore = store;
   }
 
+  /**
+   * [design-note X] Lead-mode system-prompt section for this chat, or undefined
+   * when the bot has no `leadTeam` or the chat is a team member's own run.
+   */
+  private leadModePromptFor(chatId: string): string | undefined {
+    const lead = this.config.leadTeam;
+    if (!lead || isTeamMemberChat(chatId)) return undefined;
+    let members: LeadRosterMember[] | undefined;
+    try {
+      members = this.agentTeamStore?.listAgents(lead.team).map((a) => ({
+        name: a.name, engine: a.engine, role: a.role, status: a.status,
+      }));
+    } catch (err) {
+      this.logger.warn({ err, team: lead.team }, 'Lead mode: failed to read team roster');
+    }
+    return buildLeadModePrompt(lead.team, members);
+  }
+
   /** Surface an Agent Teams between-turn activity card in a user-facing chat. */
   async sendAgentActivityCard(chatId: string, body: string): Promise<void> {
     const card: CardState = this.enrichWithAgentTeams({
@@ -616,7 +694,10 @@ export class MessageBridge {
   }
 
   isBusy(chatId: string): boolean {
-    return this.runningTasks.has(chatId) || this.admitting.has(chatId);
+    // A continuation burst holds the persistent executor's only turn slot, so
+    // a user turn started now would fail with "turn … is in flight". Queue it
+    // instead; handleContinuationTurn drains the queue when the burst ends.
+    return this.runningTasks.has(chatId) || this.admitting.has(chatId) || this.continuationTasks.has(chatId);
   }
 
   /** Return info about all currently running tasks (for team status display). */
@@ -645,12 +726,111 @@ export class MessageBridge {
       for (const chatId of activity.activeChats) active.add(chatId);
       codexQueued += activity.queued;
     }
-    return { active: active.size, queued: [...this.messageQueues.values()].reduce((n, q) => n + q.length, 0) + this.pendingBatches.size + codexQueued + antigravityQueued };
+    // Only user messages count as "queued": they live in memory and a restart
+    // would lose them. Scheduled tasks are persisted as 'waiting' by the
+    // scheduler and re-enqueued after restart, so they must not block it.
+    const queuedMessages = [...this.messageQueues.values()]
+      .reduce((n, q) => n + q.filter((i) => i.kind === 'message').length, 0);
+    return { active: active.size, queued: queuedMessages + this.pendingBatches.size + codexQueued + antigravityQueued };
+  }
+
+  /** Number of scheduled tasks waiting in this chat's queue. */
+  scheduledQueueCount(chatId: string): number {
+    return (this.messageQueues.get(chatId) || []).filter((i) => i.kind === 'scheduled').length;
+  }
+
+  /**
+   * Run a scheduled task as soon as the chat is idle, in FIFO order with user
+   * messages. Resolves with the task's ApiTaskResult once it has run, or with
+   * `waitError` set if it never started (timeout / queue full / cancelled).
+   *
+   * Enqueue + idle check + admission happen synchronously (no await), so a
+   * user message arriving in between can neither collide with nor jump it.
+   */
+  enqueueScheduledTask(options: ApiTaskOptions, opts: ScheduledEnqueueOptions): Promise<ScheduledRunResult> {
+    const { chatId } = options;
+    return new Promise<ScheduledRunResult>((resolve) => {
+      const queue = this.messageQueues.get(chatId) || [];
+      if (queue.filter((i) => i.kind === 'scheduled').length >= MAX_SCHEDULED_QUEUE_SIZE) {
+        this.logger.warn({ chatId, taskId: opts.taskId, size: queue.length }, 'MessageBridge: scheduled queue full');
+        resolve({
+          success: false, responseText: '', error: 'Scheduled task queue is full',
+          waitError: 'queue_full', aheadCount: queue.length + (this.isBusy(chatId) ? 1 : 0),
+        });
+        return;
+      }
+      const item: ScheduledQueueItem = {
+        kind: 'scheduled', taskId: opts.taskId, options, enqueuedAt: Date.now(), onStart: opts.onStart, resolve,
+      };
+      item.timer = setTimeout(() => {
+        const q = this.messageQueues.get(chatId);
+        const idx = q ? q.indexOf(item) : -1;
+        if (idx < 0) return; // already started or removed
+        q!.splice(idx, 1);
+        if (q!.length === 0) this.messageQueues.delete(chatId);
+        this.logger.warn({ chatId, taskId: opts.taskId, waitedMs: Date.now() - item.enqueuedAt }, 'MessageBridge: scheduled task wait timeout');
+        resolve({
+          success: false, responseText: '', error: 'Timed out waiting for the chat to become idle',
+          waitError: 'wait_timeout', aheadCount: idx + (this.isBusy(chatId) ? 1 : 0),
+        });
+      }, Math.min(Math.max(0, opts.maxWaitMs), MAX_TIMER_MS));
+      queue.push(item);
+      this.messageQueues.set(chatId, queue);
+      if (this.isBusy(chatId)) {
+        this.audit.log({ event: 'task_queued', botName: this.config.name, chatId, userId: options.userId || 'scheduler', prompt: options.prompt, meta: { position: queue.length, scheduledTaskId: opts.taskId } });
+      }
+      this.drainIfIdle(chatId);
+    });
+  }
+
+  /** Remove a not-yet-started scheduled task from the queue. Returns false if it is not queued. */
+  cancelScheduledTask(chatId: string, taskId: string): boolean {
+    const q = this.messageQueues.get(chatId);
+    if (!q) return false;
+    const idx = q.findIndex((i) => i.kind === 'scheduled' && i.taskId === taskId);
+    if (idx < 0) return false;
+    const item = q[idx] as ScheduledQueueItem;
+    q.splice(idx, 1);
+    if (q.length === 0) this.messageQueues.delete(chatId);
+    if (item.timer) clearTimeout(item.timer);
+    item.resolve({ success: false, responseText: '', error: 'Cancelled while waiting', waitError: 'cancelled' });
+    return true;
+  }
+
+  /** Start the queue head if nothing is running or being admitted for this chat. */
+  private drainIfIdle(chatId: string): void {
+    if (!this.isBusy(chatId) && (this.messageQueues.get(chatId)?.length ?? 0) > 0) {
+      this.processQueue(chatId);
+    }
+  }
+
+  /** Admit synchronously and run a dequeued scheduled task, settling its promise. */
+  private startScheduledItem(item: ScheduledQueueItem): void {
+    if (item.timer) clearTimeout(item.timer);
+    const release = this.admit(item.options.chatId);
+    try {
+      item.onStart?.();
+    } catch (err) {
+      this.logger.warn({ err, taskId: item.taskId }, 'MessageBridge: scheduled onStart threw');
+    }
+    this.executeApiTaskInner(item.options)
+      .then(
+        (r) => item.resolve(r),
+        (err) => item.resolve({ success: false, responseText: '', error: String(err?.message || err) }),
+      )
+      .finally(release);
   }
 
   /** Stop a running task for the given chatId. Returns true if a task was stopped. */
   stopChatTask(chatId: string): boolean {
-    if (!this.runningTasks.has(chatId)) return false;
+    if (!this.runningTasks.has(chatId)) {
+      const cont = this.continuationTasks.get(chatId);
+      if (!cont) return false;
+      this.logger.info({ chatId }, 'MessageBridge: /stop aborts the in-flight continuation burst');
+      cont.abortController.abort();
+      try { cont.finish(); } catch { /* ignore */ }
+      return true;
+    }
     this.stopTask(chatId);
     return true;
   }
@@ -667,9 +847,13 @@ export class MessageBridge {
   clearChatQueue(chatId: string): number {
     const queue = this.messageQueues.get(chatId);
     if (!queue || queue.length === 0) return 0;
-    const cleared = queue.length;
-    this.messageQueues.delete(chatId);
-    this.logger.info({ chatId, cleared }, 'MessageBridge: cleared chat queue');
+    // Scheduled tasks survive /stop and /reset (product decision 2026-11-25):
+    // stopping the current turn is not a request to drop a reminder.
+    const kept = queue.filter((i) => i.kind === 'scheduled');
+    const cleared = queue.length - kept.length;
+    if (kept.length > 0) this.messageQueues.set(chatId, kept);
+    else this.messageQueues.delete(chatId);
+    if (cleared > 0) this.logger.info({ chatId, cleared, keptScheduled: kept.length }, 'MessageBridge: cleared chat queue');
     return cleared;
   }
 
@@ -1334,20 +1518,35 @@ export class MessageBridge {
       goalCondition: activeGoal,
     };
 
-    const messageId = await this.sender.sendCard(chatId, initialState);
+    // Register before the first await: the executor's turn slot is already
+    // taken, so a user message arriving now must queue, not start a turn.
+    const entry = {
+      abortController,
+      cardMessageId: '',
+      turnId: (handle as unknown as { turnId?: string }).turnId ?? 'continuation',
+      finish: () => handle.finish(),
+    };
+    this.continuationTasks.set(chatId, entry);
+    const releaseSlot = () => {
+      if (this.continuationTasks.get(chatId) === entry) this.continuationTasks.delete(chatId);
+      if (!this.isBusy(chatId)) this.processQueue(chatId);
+    };
+
+    let messageId: string | undefined;
+    try {
+      messageId = await this.sender.sendCard(chatId, initialState);
+    } catch (err) {
+      this.logger.warn({ err, chatId }, 'MessageBridge: continuation initial card threw');
+    }
     if (!messageId) {
       this.logger.warn({ chatId }, 'MessageBridge: failed to send continuation initial card');
       // Drain stream so the SDK turn still completes cleanly
       try { for await (const _msg of handle.stream) { /* drop */ } } catch { /* ignore */ }
       try { handle.finish(); } catch { /* ignore */ }
+      releaseSlot();
       return;
     }
-
-    this.continuationTasks.set(chatId, {
-      abortController,
-      cardMessageId: messageId,
-      turnId: (handle as unknown as { turnId?: string }).turnId ?? 'continuation',
-    });
+    entry.cardMessageId = messageId;
     this.logger.info({ chatId, messageId }, 'MessageBridge: continuation card opened');
 
     let lastState: CardState = initialState;
@@ -1450,10 +1649,8 @@ export class MessageBridge {
       try { await this.sendFinalCard(messageId, errorState, chatId); } catch { /* ignore */ }
     } finally {
       try { handle.finish(); } catch { /* ignore */ }
-      if (this.continuationTasks.get(chatId)?.cardMessageId === messageId) {
-        this.continuationTasks.delete(chatId);
-      }
       try { this.outputsManager.cleanup(outputsDir); } catch { /* ignore */ }
+      releaseSlot();
     }
   }
 
@@ -1714,11 +1911,22 @@ export class MessageBridge {
 
   private enrichWithAgentTeams(state: CardState, chatId?: string): CardState {
     if (!this.agentTeamStore) return state;
-    const team = chatId ? this.agentTeamStore.findTeamForChat(chatId) : undefined;
+    let team = chatId ? this.agentTeamStore.findTeamForChat(chatId) : undefined;
+    // [design-note X] A lead bot's user chats show its team while there is
+    // work in flight, without needing `teams bind --display` per chat.
+    let leadFallback = false;
+    if (!team && chatId && this.config.leadTeam && !isTeamMemberChat(chatId)) {
+      const leadTeam = this.agentTeamStore.getTeam(this.config.leadTeam.team);
+      if (leadTeam?.status === 'active') {
+        team = leadTeam;
+        leadFallback = true;
+      }
+    }
     if (!team) return state;
     const snapshot = this.agentTeamStore.status(team.name);
     if (!snapshot) return state;
     const mapped = buildAgentTeamCardSnapshot(snapshot);
+    if (leadFallback && !mapped.teamState?.tasks?.length && !mapped.backgroundEvents?.length) return state;
     return {
       ...state,
       teamState: hasTeamState(state.teamState) ? state.teamState : mapped.teamState,
@@ -1748,7 +1956,11 @@ export class MessageBridge {
     if (queue.length === 0) {
       this.messageQueues.delete(chatId);
     }
-    this.executeQuery(next).catch((err) => {
+    if (next.kind === 'scheduled') {
+      this.startScheduledItem(next);
+      return;
+    }
+    this.executeQuery(next.msg).catch((err) => {
       this.logger.error({ err, chatId }, 'Error processing queued message');
       if (!/abort/i.test(String(err?.message))) {
         this.sender.sendTextNotice(chatId, '❌ 排队消息处理失败', `${String(err?.message || err).slice(0, 300)}\n\n请把该消息重发一次。`, 'red').catch(() => {});
@@ -1827,6 +2039,7 @@ export class MessageBridge {
     // an exact bare "reset" as /reset so it can abort a running PTY turn and
     // clear the session instead of being queued behind the old task.
     if (text.trim().toLowerCase() === 'reset') {
+      await this.slashPickers.cancel(chatId, '收到了其他命令');
       await this.commandHandler.handle({ ...msg, text: '/reset' });
       return;
     }
@@ -1843,6 +2056,8 @@ export class MessageBridge {
 
     // Handle commands (always allowed, even during pending questions)
     if (text.startsWith('/')) {
+      // Any command supersedes an open picker (a bare /resume re-opens it).
+      await this.slashPickers.cancel(chatId, '收到了其他命令');
       // Bare client-side slash commands (no argument) that we surface as a
       // selectable Feishu picker card instead of passing the argless command
       // through to the TUI (which would just open an autocomplete menu).
@@ -1857,8 +2072,11 @@ export class MessageBridge {
       // across turns. The actual goal mechanism still runs inside Claude Code.
       this.mirrorGoalCommand(chatId, text);
 
-      // Unrecognized /xxx command — pass through to Claude
-      if (this.runningTasks.has(chatId)) {
+      // Unrecognized /xxx command — pass through to Claude. isBusy, not just
+      // runningTasks: a turn that is still being admitted (downloading media,
+      // sending the thinking card) or winding down after /stop must not get a
+      // second, concurrent turn on the same session.
+      if (this.isBusy(chatId)) {
         await this.sender.sendTextNotice(
           chatId,
           '⏳ Task In Progress',
@@ -1924,8 +2142,10 @@ export class MessageBridge {
       // queue — a user can still refine their pending message when full.
       const tail = queue[queue.length - 1];
       // [design-note P] 追加 parentId 相等判断：引用不同消息的排队消息不合并（各注入各的引文）
-      if (tail && tail.userId === msg.userId && tail.parentId === msg.parentId) {
-        queue[queue.length - 1] = mergeSameSenderMessages(tail, msg);
+      // Only merge into a MESSAGE tail: a scheduled task between two messages
+      // from the same sender keeps them apart so FIFO order stays truthful.
+      if (tail && tail.kind === 'message' && tail.msg.userId === msg.userId && tail.msg.parentId === msg.parentId) {
+        queue[queue.length - 1] = { kind: 'message', msg: mergeSameSenderMessages(tail.msg, msg) };
         this.messageQueues.set(chatId, queue);
         this.audit.log({ event: 'task_queued_merged', botName: this.config.name, chatId, userId: msg.userId, prompt: msg.text, meta: { position: queue.length } });
         await this.sender.sendTextNotice(
@@ -1937,7 +2157,9 @@ export class MessageBridge {
         return;
       }
 
-      if (queue.length >= MAX_QUEUE_SIZE) {
+      // The cap counts user messages only — queued scheduled tasks have their
+      // own cap (MAX_SCHEDULED_QUEUE_SIZE) and must not crowd users out.
+      if (countQueuedMessages(queue) >= MAX_QUEUE_SIZE) {
         await this.sender.sendTextNotice(
           chatId,
           '⏳ Queue Full',
@@ -1946,7 +2168,7 @@ export class MessageBridge {
         );
         return;
       }
-      queue.push(msg);
+      queue.push({ kind: 'message', msg });
       this.messageQueues.set(chatId, queue);
       this.audit.log({ event: 'task_queued', botName: this.config.name, chatId, userId: msg.userId, prompt: msg.text, meta: { position: queue.length } });
       await this.sender.sendTextNotice(
@@ -2203,8 +2425,8 @@ export class MessageBridge {
     // 起跑，下载完成后 nextTurn 撞车被静默吃掉。
     if (this.isBusy(chatId)) {
       const queue = this.messageQueues.get(chatId) || [];
-      if (queue.length < MAX_QUEUE_SIZE) {
-        queue.push(merged);
+      if (countQueuedMessages(queue) < MAX_QUEUE_SIZE) {
+        queue.push({ kind: 'message', msg: merged });
         this.messageQueues.set(chatId, queue);
         this.sender.sendTextNotice(chatId, '📋 Queued', `Your ${batch.messages.length} media message(s) have been queued.`, 'blue')
           .catch(() => {});
@@ -2237,7 +2459,13 @@ export class MessageBridge {
     const token = Symbol('admission');
     this.admitting.set(chatId, token);
     return () => {
-      if (this.admitting.get(chatId) === token) this.admitting.delete(chatId);
+      if (this.admitting.get(chatId) !== token) return;
+      this.admitting.delete(chatId);
+      // Idle safety net: the normal path drains in the turn's finally (while
+      // still admitted), but a turn ended by /stop skips that drain — stopTask
+      // already removed it from runningTasks — leaving anything that queued
+      // during the wind-down stranded until some unrelated message arrived.
+      this.drainIfIdle(chatId);
     };
   }
 
@@ -2287,7 +2515,6 @@ export class MessageBridge {
     const { session, engineName } = this.prepareSessionForExecution(chatId);
     const cwd = session.workingDirectory;
     const abortController = new AbortController();
-    const activeEngine = session.engine ?? resolveEngineName(this.config);
     const enginePromptText = text;
 
     // [design-note T] 空闲 ≥3h 且已压缩过的会话：本回合开新会话并注入交接（编排见
@@ -2306,7 +2533,7 @@ export class MessageBridge {
     let imagePath: string | undefined;
     let filePath: string | undefined;
     if (imageKey) {
-      imagePath = path.join(downloadsDir, `${imageKey}.png`);
+      imagePath = attachmentSavePath(downloadsDir, 'image', imageKey);
       const res = await this.sender.downloadImage(msgId, imageKey, imagePath);
       if (res === true) {
         prompt = `${enginePromptText}\n\n[Image saved at: ${imagePath}]\nPlease use the Read tool to read and analyze this image file.`;
@@ -2318,7 +2545,7 @@ export class MessageBridge {
 
     // Handle file download if present
     if (fileKey && fileName) {
-      filePath = path.join(downloadsDir, `${fileKey}_${fileName}`);
+      filePath = attachmentSavePath(downloadsDir, 'file', fileKey, fileName);
       const res = await this.sender.downloadFile(msgId, fileKey, filePath);
       if (res === true) {
         prompt = `${enginePromptText}\n\n[File saved at: ${filePath}]\nPlease use the Read tool (for text/code files, images, PDFs) or Bash tool (for other formats) to read and analyze this file.`;
@@ -2334,7 +2561,7 @@ export class MessageBridge {
     if (msg.extraMedia && msg.extraMedia.length > 0) {
       for (const media of msg.extraMedia) {
         if (media.imageKey) {
-          const p = path.join(downloadsDir, `${media.imageKey}.png`);
+          const p = attachmentSavePath(downloadsDir, 'image', media.imageKey);
           const res = await this.sender.downloadImage(media.messageId, media.imageKey, p);
           if (res === true) {
             extraPaths.push(p);
@@ -2345,7 +2572,7 @@ export class MessageBridge {
           }
         }
         if (media.fileKey && media.fileName) {
-          const p = path.join(downloadsDir, `${media.fileKey}_${media.fileName}`);
+          const p = attachmentSavePath(downloadsDir, 'file', media.fileKey, media.fileName);
           const res = await this.sender.downloadFile(media.messageId, media.fileKey, p);
           if (res === true) {
             extraPaths.push(p);
@@ -2399,7 +2626,7 @@ export class MessageBridge {
       return;
     }
 
-    const apiContext = { botName: this.config.name, chatId };
+    const apiContext = { botName: this.config.name, chatId, leadModePrompt: this.leadModePromptFor(chatId) };
 
     const rateLimiter = new RateLimiter(1500);
 
@@ -2571,6 +2798,28 @@ export class MessageBridge {
 
     let lastState: CardState = initialState;
 
+    // [design-note X] A lead's turn mostly sits in one blocking `teams wait`
+    // while members work elsewhere, so no stream events arrive to refresh the
+    // card. Re-render it periodically with the team snapshot (members, open
+    // tasks, each running member's latest step) until the stream ends.
+    let leadProgressTimer: ReturnType<typeof setInterval> | undefined;
+    const stopLeadProgress = () => {
+      if (leadProgressTimer) clearInterval(leadProgressTimer);
+      leadProgressTimer = undefined;
+    };
+    if (this.config.leadTeam && !isTeamMemberChat(chatId)) {
+      leadProgressTimer = setInterval(() => {
+        if (abortController.signal.aborted || lastState.status === 'complete' || lastState.status === 'error') return;
+        const snapshotState = lastState;
+        rateLimiter.schedule(() => {
+          if (!abortController.signal.aborted && leadProgressTimer) {
+            this.sender.updateCard(messageId, this.enrichWithAgentTeams(snapshotState, chatId));
+          }
+        });
+      }, leadProgressRefreshMs());
+      leadProgressTimer.unref?.();
+    }
+
     try {
       for await (const message of executionHandle.stream) {
         if (abortController.signal.aborted) break;
@@ -2728,6 +2977,7 @@ export class MessageBridge {
         }
       }
 
+      stopLeadProgress();
       await rateLimiter.cancelAndWait();
 
       // Force terminal state if stream ended without one
@@ -2765,6 +3015,9 @@ export class MessageBridge {
         });
         executionHandle.finish();
         runningTask.executionHandle = retryHandle;
+        // Timeout / idle timers and the finally block act on `executionHandle`;
+        // point them at the live retry handle, not the finished one.
+        executionHandle = retryHandle;
 
         for await (const message of retryHandle.stream) {
           if (abortController.signal.aborted) break;
@@ -2792,6 +3045,9 @@ export class MessageBridge {
         });
         executionHandle.finish();
         runningTask.executionHandle = retryHandle;
+        // Timeout / idle timers and the finally block act on `executionHandle`;
+        // point them at the live retry handle, not the finished one.
+        executionHandle = retryHandle;
 
         for await (const message of retryHandle.stream) {
           if (abortController.signal.aborted) break;
@@ -2869,6 +3125,9 @@ export class MessageBridge {
           });
           executionHandle.finish();
           runningTask.executionHandle = retryHandle;
+          // Timeout / idle timers and the finally block act on `executionHandle`;
+          // point them at the live retry handle, not the finished one.
+          executionHandle = retryHandle;
 
           for await (const message of retryHandle.stream) {
             if (abortController.signal.aborted) break;
@@ -2943,6 +3202,7 @@ export class MessageBridge {
       await this.sendFinalCard(messageId, errorState, chatId);
     } finally {
       clearTimeout(timeoutId);
+      stopLeadProgress();
       if (idleTimerId) clearTimeout(idleTimerId);
       if (runningTask.questionTimeoutId) {
         clearTimeout(runningTask.questionTimeoutId);
@@ -3026,7 +3286,7 @@ export class MessageBridge {
     const effectiveMessageId = messageId || `api-${chatId}-${Date.now()}`;
     options.onUpdate?.(initialState, effectiveMessageId, false);
 
-    const apiContext = { botName: this.config.name, chatId, groupMembers: options.groupMembers, groupId: options.groupId };
+    const apiContext = { botName: this.config.name, chatId, groupMembers: options.groupMembers, groupId: options.groupId, leadModePrompt: this.leadModePromptFor(chatId) };
 
     // Forward-declare for the onTeamEvent closure below (only assigned once;
     // const cannot be uninitialised — see same pattern in executeQuery).
@@ -3224,6 +3484,9 @@ export class MessageBridge {
         });
         executionHandle.finish();
         runningTask.executionHandle = retryHandle;
+        // Timeout / idle timers and the finally block act on `executionHandle`;
+        // point them at the live retry handle, not the finished one.
+        executionHandle = retryHandle;
 
         for await (const message of retryHandle.stream) {
           if (abortController.signal.aborted) break;
@@ -3304,6 +3567,9 @@ export class MessageBridge {
           });
           executionHandle.finish();
           runningTask.executionHandle = retryHandle;
+          // Timeout / idle timers and the finally block act on `executionHandle`;
+          // point them at the live retry handle, not the finished one.
+          executionHandle = retryHandle;
 
           for await (const message of retryHandle.stream) {
             if (abortController.signal.aborted) break;
@@ -3448,24 +3714,31 @@ export class MessageBridge {
         sessionId: session.sessionId,
         engine: engineName,
         hasActiveGoal: !!session.activeGoal,
+        // [design-note X] lead mode keeps the lead's context small; team
+        // members reuse one session per agent, so cap theirs too
+        contextLimitTokens: isTeamMemberChat(chatId) ? memberRolloverThreshold() : leadRolloverThreshold(this.config.leadTeam),
       });
       this.logger.debug({ chatId, source, ...decision, transcriptPath: undefined }, 'session rollover check');
       if (!decision.rollover) return { rolledOver: false };
-      const handoffReminder = this.buildHandoffReminder(chatId, decision.idleMs ?? 0);
+      // Team member tasks are self-contained (the task carries its own brief),
+      // and the handoff wording is written for user chats — skip it there.
+      const handoffReminder = isTeamMemberChat(chatId)
+        ? undefined
+        : this.buildHandoffReminder(chatId, decision.idleMs ?? 0, decision.reason, decision.contextTokens);
       const previousSessionId = this.sessionManager.rolloverSession(chatId);
       try {
-        await this.releaseChatExecutor(chatId, 'idle-compacted-rollover');
+        await this.releaseChatExecutor(chatId, `${decision.reason}-rollover`);
       } catch (err) {
         this.logger.warn({ err, chatId }, 'rollover: failed to release persistent executor');
       }
       const idleHours = Math.round(((decision.idleMs ?? 0) / 3_600_000) * 10) / 10;
-      this.logger.info({ chatId, source, previousSessionId, idleHours, handoff: !!handoffReminder }, 'session rolled over: idle + compacted');
+      this.logger.info({ chatId, source, previousSessionId, idleHours, reason: decision.reason, contextTokens: decision.contextTokens, handoff: !!handoffReminder }, `session rolled over: ${decision.reason}`);
       this.audit.log({
         event: 'session_rollover',
         botName: this.config.name,
         chatId,
         userId,
-        meta: { source, previousSessionId, idleHours, handoff: !!handoffReminder },
+        meta: { source, previousSessionId, idleHours, reason: decision.reason, ...(decision.contextTokens !== undefined ? { contextTokens: decision.contextTokens } : {}), handoff: !!handoffReminder },
       });
       return { rolledOver: true, handoffReminder };
     } catch (err) {
@@ -3478,15 +3751,15 @@ export class MessageBridge {
    * [design-note T] 从 SessionRegistry 取本群最近几轮（只含真正到达 bot 的回合）
    * 渲染成交接块。没有 registry / 没有记录 → undefined（新会话照开，只是不带交接）。
    */
-  private buildHandoffReminder(chatId: string, idleMs: number): string | undefined {
+  private buildHandoffReminder(chatId: string, idleMs: number, reason?: string, contextTokens?: number): string | undefined {
     if (!this.sessionRegistry) return undefined;
     try {
-      const record = this.sessionRegistry.findByChatId(chatId);
+      const record = this.sessionRegistry.findByChatId(chatId, this.config.name);
       if (!record) return undefined;
       const turns: HandoffTurn[] = this.sessionRegistry
         .getMessages(record.id)
         .map(m => ({ role: m.role, text: m.text, timestamp: m.timestamp }));
-      return renderHandoffReminder({ turns, idleMs });
+      return renderHandoffReminder({ turns, idleMs, reason, contextTokens });
     } catch (err) {
       this.logger.warn({ err, chatId }, 'rollover: failed to build handoff reminder');
       return undefined;
@@ -3559,6 +3832,11 @@ export class MessageBridge {
     this.pendingBetweenTurnQuestions.clear();
     this.recentQuestionCard.clear();
     this.exitPlanCardsShown.clear();
+    // Scheduled items are persisted as 'waiting' by the scheduler (destroyed
+    // first in index.ts) and re-enqueued after restart — just stop their timers.
+    for (const q of this.messageQueues.values()) {
+      for (const item of q) if (item.kind === 'scheduled' && item.timer) clearTimeout(item.timer);
+    }
     this.messageQueues.clear();
     this.sessionManager.destroy();
     // Tear down persistent executors (Stage 2). This is the one inherently

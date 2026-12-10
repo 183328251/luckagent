@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { BotRegistry } from '../src/api/bot-registry.js';
 import { AgentTeamStore } from '../src/agent-teams/team-store.js';
-import { AgentTeamSupervisor } from '../src/agent-teams/team-supervisor.js';
+import { AgentTeamSupervisor, formatMemberStep } from '../src/agent-teams/team-supervisor.js';
 
 const logger = {
   child: () => logger,
@@ -22,11 +22,13 @@ function makeStore() {
 function makeRegistry(executeApiTask: any, stopChatTask = vi.fn(), sendAgentActivityCard = vi.fn()) {
   const setSessionEngine = vi.fn();
   const setSessionId = vi.fn();
+  const releaseChatExecutor = vi.fn(async () => {});
   const bridge = {
     getSessionManager: () => ({ setSessionEngine, setSessionId }),
     executeApiTask,
     stopChatTask,
     sendAgentActivityCard,
+    releaseChatExecutor,
   };
   const registry = new BotRegistry();
   registry.register({
@@ -40,7 +42,7 @@ function makeRegistry(executeApiTask: any, stopChatTask = vi.fn(), sendAgentActi
       claude: { defaultWorkingDirectory: process.cwd() },
     },
   } as any);
-  return { registry, bridge, setSessionEngine, setSessionId, stopChatTask, sendAgentActivityCard };
+  return { registry, bridge, setSessionEngine, setSessionId, stopChatTask, sendAgentActivityCard, releaseChatExecutor };
 }
 
 async function waitFor(assertion: () => void): Promise<void> {
@@ -103,7 +105,7 @@ describe('AgentTeamSupervisor', () => {
       responseText: `done from ${chatId}`,
       sessionId: `session-${chatId}`,
     }));
-    const { registry, setSessionEngine } = makeRegistry(executeApiTask);
+    const { registry, setSessionEngine, releaseChatExecutor } = makeRegistry(executeApiTask);
 
     const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
     await supervisor.tick();
@@ -116,6 +118,7 @@ describe('AgentTeamSupervisor', () => {
       }));
     });
     expect(setSessionEngine).toHaveBeenCalledWith('team:demo:worker', 'deepseek');
+    expect(releaseChatExecutor).not.toHaveBeenCalled(); // shared (non-isolated) session is kept
     expect(store.listTasks('demo')[0]).toMatchObject({ status: 'completed', result: 'done from team:demo:worker' });
     expect(store.getAgent('demo', 'worker')).toMatchObject({ sessionId: 'session-team:demo:worker' });
     expect(store.listMessages('demo', 'worker', true)).toHaveLength(0);
@@ -134,6 +137,28 @@ describe('AgentTeamSupervisor', () => {
     expect(runs.some((run) => run.agentName === 'lead')).toBe(false);
     supervisor.destroy();
     store.close();
+  });
+
+  it('releases the executor of each isolated (parallel) run when it ends, but keeps the shared session\'s', async () => {
+    const store = makeStore();
+    store.createTeam('demo', 'Demo');
+    store.createAgent('demo', { name: 'worker', engine: 'deepseek', role: 'Worker' });
+    store.createTask('demo', { subject: 'Task A', owner: 'worker' });
+    store.createTask('demo', { subject: 'Task B', owner: 'worker' });
+    const executeApiTask = vi.fn(async ({ chatId }: { chatId: string }) => ({ success: true, responseText: `done ${chatId}` }));
+    const { registry, releaseChatExecutor } = makeRegistry(executeApiTask);
+
+    const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
+    await supervisor.tick();
+    await waitFor(() => {
+      expect(store.listTasks('demo').every((t) => t.status === 'completed')).toBe(true);
+      expect(releaseChatExecutor).toHaveBeenCalledTimes(2);
+    });
+    const released = releaseChatExecutor.mock.calls.map((c: any[]) => c[0] as string);
+    expect(released.every((id) => /^team:demo:worker:.+/.test(id))).toBe(true);
+    expect(new Set(released).size).toBe(2);
+    expect(released).not.toContain('team:demo:worker');
+    supervisor.destroy();
   });
 
   it('sends an agent activity card to display chats when a member finishes', async () => {
@@ -162,6 +187,68 @@ describe('AgentTeamSupervisor', () => {
     expect(sendAgentActivityCard.mock.calls[0][1]).not.toContain('Completed run');
     supervisor.destroy();
     store.close();
+  });
+
+  it('sends activity cards from the bot that leads the team, not the execution host', async () => {
+    const store = makeStore();
+    store.createTeam('demo', 'Demo', { displayChatIds: ['oc_main'] });
+    store.createAgent('demo', { name: 'worker', engine: 'deepseek' });
+    store.createTask('demo', { subject: 'Notify task', owner: 'worker' });
+
+    const executeApiTask = vi.fn(async () => ({ success: true, responseText: 'member report', sessionId: 'sid' }));
+    const hostCard = vi.fn();
+    const { registry } = makeRegistry(executeApiTask, vi.fn(), hostCard);
+    const leadCard = vi.fn();
+    registry.register({
+      name: 'LeadBot',
+      platform: 'feishu',
+      bridge: { sendAgentActivityCard: leadCard },
+      sender: {},
+      config: { name: 'LeadBot', engine: 'claude', leadTeam: { team: 'demo' }, claude: {} },
+    } as any);
+    const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
+
+    await supervisor.tick();
+    await waitFor(() => {
+      expect(leadCard).toHaveBeenCalledWith('oc_main', expect.stringContaining('demo / worker'));
+    });
+    expect(executeApiTask).toHaveBeenCalledTimes(1); // still executed on the host
+    expect(hostCard).not.toHaveBeenCalled();
+    supervisor.destroy();
+    store.close();
+  });
+
+  it('records the member\'s latest step as live run output, replaced by the final reply', async () => {
+    const store = makeStore();
+    store.createTeam('demo', 'Demo');
+    store.createAgent('demo', { name: 'worker', engine: 'deepseek' });
+    store.createTask('demo', { subject: 'Step task', owner: 'worker' });
+
+    let seenDuringRun: string | undefined;
+    const executeApiTask = vi.fn(async (opts: any) => {
+      opts.onUpdate({ responseText: '', toolCalls: [{ name: 'Bash', detail: 'ls', status: 'done' }, { name: 'Write', detail: 'flow.mmd', status: 'running' }] });
+      seenDuringRun = store.listRuns('demo')[0]?.output;
+      return { success: true, responseText: 'final report', sessionId: 'sid' };
+    });
+    const { registry } = makeRegistry(executeApiTask);
+    const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
+
+    await supervisor.tick();
+    await waitFor(() => expect(store.listRuns('demo')[0]?.status).toBe('completed'));
+    expect(seenDuringRun).toBe('第 2 步 · Write flow.mmd');
+    expect(store.listRuns('demo')[0]?.output).toBe('final report');
+    supervisor.destroy();
+    store.close();
+  });
+
+  it('formats the latest member step compactly', () => {
+    expect(formatMemberStep(undefined)).toBeUndefined();
+    expect(formatMemberStep([])).toBeUndefined();
+    expect(formatMemberStep([{ name: 'Read', detail: '', status: 'done' }])).toBe('第 1 步 · Read');
+    const long = formatMemberStep([{ name: 'Bash', detail: `a\n${'x'.repeat(200)}`, status: 'running' }])!;
+    expect(long.startsWith('第 1 步 · Bash a x')).toBe(true);
+    expect(long.endsWith('…')).toBe(true);
+    expect(long.length).toBeLessThan(110);
   });
 
   it('emits one idle digest when a busy team drains all open work', async () => {
@@ -447,6 +534,8 @@ describe('AgentTeamSupervisor', () => {
     expect(store.listMessages('demo', 'reviewer', true)).toHaveLength(0);
     expect(pending.map((run) => run.prompt).join('\n')).toContain(`#${apiTask.id}`);
     expect(pending.map((run) => run.prompt).join('\n')).toContain(`#${uiTask.id}`);
+    // [design-note X] every member prompt carries the evidence rules
+    for (const run of pending) expect(run.prompt).toContain('"Evidence" section');
 
     for (const run of pending) {
       run.resolve({ success: true, responseText: 'verified', sessionId: run.chatId });

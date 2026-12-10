@@ -9,7 +9,7 @@ import { resolveClaudeAuthEnv, nonessentialTrafficSettings } from './auth-env.js
 import type { Logger } from '../../utils/logger.js';
 import { AsyncQueue } from '../../utils/async-queue.js';
 import { makeCanUseTool } from './exit-plan-mode.js';
-import { createMemoryGuardHook } from '../../utils/memory-export-guard.js';
+import { createMemoryGuardHook, defaultDenialLogPath } from '../../utils/memory-export-guard.js';
 
 const isWindows = process.platform === 'win32';
 
@@ -173,6 +173,8 @@ export interface ApiContext {
   groupMembers?: string[];
   /** Group ID — used to build grouptalk chatIds for inter-bot communication. */
   groupId?: string;
+  /** Lead-mode system-prompt section (bots with `leadTeam`, user-facing chats only). */
+  leadModePrompt?: string;
 }
 
 /**
@@ -382,6 +384,7 @@ export class ClaudeExecutor {
       appendSections.push(
         `## Luckagent API\nYou are running as bot "${apiContext.botName}" in chat "${apiContext.chatId}".\nUse the /luckagent skill for full API documentation (agent bus, scheduling, bot management).`
       );
+      if (apiContext.leadModePrompt) appendSections.push(apiContext.leadModePrompt);
 
       // Agent Teams namespace guidance: the team config lives at
       // ~/.claude/teams/{name}/, which is shared across all bots and chats
@@ -565,7 +568,11 @@ export class ClaudeExecutor {
     // separate card (StreamProcessor + sendPlanContent).
     queryOptions.canUseTool = makeCanUseTool(this.logger);
 
-    const memoryGuardHook = createMemoryGuardHook(this.logger); // [design-note U]
+    const memoryGuardHook = createMemoryGuardHook(this.logger, { // [design-note U]
+      denialLogPath: defaultDenialLogPath(),
+      bot: apiContext?.botName,
+      chatId: apiContext?.chatId,
+    });
     queryOptions.hooks = {
       PreToolUse: [
         {
