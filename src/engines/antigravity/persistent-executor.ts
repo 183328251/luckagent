@@ -11,6 +11,16 @@ import type { ExecutionHandle, ExecutorOptions, SDKMessage } from '../claude/exe
 import { AntigravityAcpClient, type RpcRequest, type RpcNotification } from './acp-client.js';
 import { buildAntigravityPrompt } from './executor.js';
 
+function imageMimeType(bytes: Buffer): string | undefined {
+  const header = bytes.toString('hex', 0, 8);
+  if (header.startsWith('ffd8ff')) return 'image/jpeg';
+  if (header === '89504e470d0a1a0a') return 'image/png';
+  const tag = bytes.toString('latin1', 0, 6);
+  if (tag === 'GIF87a' || tag === 'GIF89a') return 'image/gif';
+  if (tag.startsWith('RIFF') && bytes.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return undefined;
+}
+
 interface Question {
   request: RpcRequest;
   fields?: Record<string, any>;
@@ -209,17 +219,10 @@ export class PersistentAntigravityExecutor extends EventEmitter {
         ];
         for (const match of options.prompt.matchAll(/\[Image saved at: (.+?)\]/g)) {
           if (!existsSync(match[1])) continue;
-          const ext = path.extname(match[1]).toLowerCase();
-          const mime = (
-            {
-              '.png': 'image/png',
-              '.jpg': 'image/jpeg',
-              '.jpeg': 'image/jpeg',
-              '.webp': 'image/webp',
-              '.gif': 'image/gif',
-            } as Record<string, string>
-          )[ext];
-          if (mime) prompt.push({ type: 'image', mimeType: mime, data: readFileSync(match[1]).toString('base64') });
+          // Feishu image downloads use a .png filename even when the bytes are JPEG or another format.
+          const bytes = readFileSync(match[1]);
+          const mimeType = imageMimeType(bytes);
+          if (mimeType) prompt.push({ type: 'image', mimeType, data: bytes.toString('base64') });
         }
         const result = await this.client.call('session/prompt', { sessionId: session.id, prompt });
         this.finish(

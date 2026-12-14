@@ -111,6 +111,32 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 describe('Antigravity ACP runtime', () => {
+  it('sends Feishu images with the MIME type of their bytes even when saved as .png', async () => {
+    const images = [
+      { header: 'ffd8ffe0', mimeType: 'image/jpeg' },
+      { header: '89504e470d0a1a0a', mimeType: 'image/png' },
+      { header: '524946460400000057454250', mimeType: 'image/webp' },
+      { header: '474946383961', mimeType: 'image/gif' },
+      { header: '6e6f7420616e20696d616765' },
+    ];
+    const attachments = images.map(({ header }, i) => {
+      const imagePath = path.join(root, `img_${i}.png`);
+      fs.writeFileSync(imagePath, Buffer.from(header, 'hex'));
+      return `[Image saved at: ${imagePath}]`;
+    });
+    const pending = collect(runtime.startExecution({ ...options('s'), prompt: attachments.join('\n') }));
+    await tick();
+    client.done('s');
+    expect((await pending).at(-1)?.is_error).toBe(false);
+
+    const { prompt } = client.calls.find(({ method }) => method === 'session/prompt')!.params;
+    expect(prompt.slice(1)).toEqual(images.filter(({ mimeType }) => mimeType).map(({ header, mimeType }) => ({
+      type: 'image',
+      mimeType,
+      data: Buffer.from(header, 'hex').toString('base64'),
+    })));
+  });
+
   it('renders native model/context metadata live and after compaction without cumulative-token guesses', async () => {
     client.update('s', { sessionUpdate: 'usage_update', used: 12000, size: 1000000 });
     const processor = new StreamProcessor('test');
