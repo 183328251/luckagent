@@ -1,6 +1,5 @@
 import { AntigravityWork } from './work.js';
 import { formQuestions, formAnswer } from './questions.js';
-import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -10,12 +9,8 @@ import type { Logger } from '../../utils/logger.js';
 import { AsyncQueue } from '../../utils/async-queue.js';
 import type { ExecutionHandle, ExecutorOptions, SDKMessage } from '../claude/executor.js';
 import { AntigravityAcpClient, type RpcRequest, type RpcNotification } from './acp-client.js';
-import { physicalCwd } from '../claude/session-lister.js';
 import { buildAntigravityPrompt } from './executor.js';
 import { AntigravitySkillTurn } from './skill-usage.js';
-import {
-  CODEX_MEMORY_SERVER, projectMemoryPrompt, projectMemoryRuntimeArgs, recordProjectMemoryRecall,
-} from '../codex/project-memory.js';
 
 function imageMimeType(bytes: Buffer): string | undefined {
   const header = bytes.toString('hex', 0, 8);
@@ -45,8 +40,6 @@ interface Turn {
   tools: Set<string>;
   skills: AntigravitySkillTurn;
   subagents: Map<string, string>;
-  memoryCalls?: Map<string, string | undefined>;
-  recalledNotes?: Set<string>;
 }
 interface Session {
   id: string;
@@ -54,7 +47,6 @@ interface Session {
   cwd: string;
   model?: string;
   configOptions?: any[];
-  projectMemory?: boolean;
   active?: Turn;
 }
 
@@ -73,7 +65,7 @@ export class PersistentAntigravityExecutor extends EventEmitter {
   ) {
     super();
     this.work = new AntigravityWork(config, (options) => this.startExecution(options));
-    this.client = client ?? new AntigravityAcpClient(logger, config.antigravity, config.claude.defaultWorkingDirectory, config.antigravityMemory);
+    this.client = client ?? new AntigravityAcpClient(logger, config.antigravity, config.claude.defaultWorkingDirectory);
     this.client.on('notification', (message: RpcNotification) => this.onUpdate(message));
     this.client.on('request', (request: RpcRequest) => this.onRequest(request));
     this.client.on('disconnected', (error: Error) => {
@@ -120,16 +112,9 @@ export class PersistentAntigravityExecutor extends EventEmitter {
         dirs.some((dir) => !dir.startsWith(path.resolve(options.cwd) + path.sep))
       )
         throw new Error('This Antigravity CLI cannot grant additional workspace directories; update the CLI');
-      const projectMemory = this.config.antigravityMemory && this.config.codexMemory?.enabled &&
-        physicalCwd(options.cwd) === physicalCwd(this.config.claude.defaultWorkingDirectory);
       const response = await this.client.call(method, {
         cwd: options.cwd,
-        mcpServers: projectMemory ? [{
-          name: CODEX_MEMORY_SERVER,
-          command: process.execPath,
-          args: projectMemoryRuntimeArgs(this.config.claude.defaultWorkingDirectory),
-          env: [],
-        }] : [],
+        mcpServers: [],
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         ...(caps.sessionCapabilities?.additionalDirectories ? { additionalDirectories: dirs } : {}),
       });
@@ -138,7 +123,6 @@ export class PersistentAntigravityExecutor extends EventEmitter {
         chatId: options.apiContext?.chatId,
         cwd: options.cwd,
         configOptions: response.configOptions,
-        projectMemory,
         model: response.models?.currentModelId,
       };
       if (!session.id) throw new Error('Antigravity did not return a session ID');
@@ -221,24 +205,19 @@ export class PersistentAntigravityExecutor extends EventEmitter {
         }
         if (session.active) throw new Error('Antigravity session already has an active turn');
         session.active = turn;
-        if (session.projectMemory) {
-          turn.memoryCalls = new Map();
-          turn.recalledNotes = new Set();
-        }
         turn.queue.enqueue({
           type: 'system',
           subtype: 'init',
           session_id: session.id,
           engineStats: this.sessionStats(session.id),
         });
-        const privateMemory = session.projectMemory ? projectMemoryPrompt(this.config, options.cwd) : '';
         const prompt: Array<Record<string, unknown>> = [
           {
             type: 'text',
-            text: [privateMemory, buildAntigravityPrompt(options).replace(
+            text: buildAntigravityPrompt(options).replace(
               'If user input is required, ask in your final reply.',
               'If user input is required, use the native question tool and wait for the answer.',
-            )].filter(Boolean).join('\n\n'),
+            ),
           },
         ];
         for (const match of options.prompt.matchAll(/\[Image saved at: (.+?)\]/g)) {
@@ -276,16 +255,6 @@ export class PersistentAntigravityExecutor extends EventEmitter {
     this.dismiss(turn);
     const session = sessionId && this.sessions.get(sessionId);
     if (session && session.active === turn) session.active = undefined;
-    if (sessionId && turn.recalledNotes?.size) {
-      const turnId = randomUUID();
-      try {
-        for (const file of turn.recalledNotes) {
-          recordProjectMemoryRecall(turn.options.cwd, sessionId, turnId, file, new Date(), 'antigravity');
-        }
-      } catch (error) {
-        this.logger.warn({ error: String(error) }, 'Could not record Antigravity private memory recalls');
-      }
-    }
     const storeDir = process.env.SESSION_STORE_DIR || path.join(os.homedir(), '.luckagent');
     turn.skills.persist(storeDir, this.config.name, turn.options.cwd, sessionId, this.logger);
     turn.queue.enqueue({
@@ -358,24 +327,6 @@ export class PersistentAntigravityExecutor extends EventEmitter {
       });
     } else if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate)) {
       const id = update.toolCallId;
-      const input = update.rawInput;
-      if (turn.memoryCalls && input?.ServerName === CODEX_MEMORY_SERVER && update.name === 'call_mcp_tool') {
-        const file = input.ToolName === 'read_note' ? input.Arguments?.file : undefined;
-        if (!turn.memoryCalls.has(id) || typeof file === 'string') {
-          turn.memoryCalls.set(id, typeof file === 'string' ? file : undefined);
-        }
-      }
-      if (turn.memoryCalls?.has(id)) {
-        // Private notes and save arguments must stay out of the bridge's UI event stream.
-        const file = turn.memoryCalls.get(id);
-        if (file && update.status === 'completed' && typeof update.rawOutput === 'string') {
-          try {
-            const note = JSON.parse(update.rawOutput);
-            if (typeof note?.content === 'string' && /^[a-f0-9]{64}$/.test(note.revision)) turn.recalledNotes?.add(file);
-          } catch { /* Only successful broker reads count as recalls. */ }
-        }
-        return;
-      }
       // ACP clients may send the arguments in a later update for an existing tool call.
       turn.skills.touch(update.name, update.rawInput ?? update.locations);
       if (!turn.tools.has(id)) {
@@ -439,10 +390,6 @@ export class PersistentAntigravityExecutor extends EventEmitter {
     }
     let questions: any[];
     if (request.method === 'session/request_permission') {
-      if (this.config.antigravityMemory && request.params.toolCall?.rawInput?.BypassSandbox === true) {
-        this.client.respond(request.id, { outcome: { outcome: 'cancelled' } });
-        return;
-      }
       const options = request.params.options ?? [];
       const labels = options.map((o: any) => o.name);
       turn.question = { request, options, labels };

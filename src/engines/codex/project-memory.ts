@@ -154,7 +154,7 @@ export function projectMemoryPrompt(config: BotConfigBase, cwd: string): string 
   ].join('\n');
 }
 
-export function projectMemoryRuntimeArgs(workdir: string, home = os.homedir()): string[] {
+function projectMemoryRuntimeArgs(workdir: string, home = os.homedir()): string[] {
   const js = fileURLToPath(new URL('./project-memory-runtime.js', import.meta.url));
   const entry = fs.existsSync(js) ? [js] : ['--import', createRequire(import.meta.url).resolve('tsx'), fileURLToPath(new URL('./project-memory-runtime.ts', import.meta.url))];
   return [...entry, 'mcp', workdir, home];
@@ -164,7 +164,7 @@ function inlineConfig(value: Record<string, string | string[] | boolean>): strin
   return `{ ${Object.entries(value).map(([key, val]) => `${JSON.stringify(key)} = ${JSON.stringify(val)}`).join(', ')} }`;
 }
 
-export function privateMemoryPaths(): string[] {
+function privateMemoryPaths(): string[] {
   const home = os.homedir();
   const codexHome = process.env.CODEX_HOME || path.join(home, '.codex');
   const stateDir = process.env.SESSION_STORE_DIR || path.join(home, '.luckagent');
@@ -223,14 +223,14 @@ export function codexMemoryOptions(config: BotConfigBase): string[] {
 }
 
 export function recordProjectMemoryRecall(
-  workdir: string, sessionId: string, turnId: string, file: string, now = new Date(), engine: 'codex' | 'antigravity' = 'codex',
+  workdir: string, sessionId: string, turnId: string, file: string, now = new Date(),
 ): void {
   if (!validNote(file)) return;
   const timestamp = now.toISOString();
   const dir = path.join(process.env.SESSION_STORE_DIR || path.join(os.homedir(), '.luckagent'), CODEX_MEMORY_RECALL_DIR);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.appendFileSync(path.join(dir, `${timestamp.slice(0, 10)}.jsonl`), JSON.stringify({
-    type: 'codex-memory-recall', engine, timestamp, sessionId, turnId, file, cwd: workdir,
+    type: 'codex-memory-recall', engine: 'codex', timestamp, sessionId, turnId, file, cwd: workdir,
     project: path.basename(path.dirname(new ProjectMemory(workdir).directory)),
   }) + '\n', { mode: 0o600 });
 }

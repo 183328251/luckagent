@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +5,7 @@ const mocks = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', () => ({ spawn: mocks.spawn }));
 import { AntigravityAcpClient } from '../src/engines/antigravity/acp-client.js';
 const logger = { warn: vi.fn() } as any;
-function fixture(projectMemory = false) {
+function fixture(skipPermissions?: boolean) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
@@ -18,13 +15,11 @@ function fixture(projectMemory = false) {
   const writes: any[] = [];
   child.stdin.on('data', (chunk) => writes.push(JSON.parse(chunk.toString())));
   mocks.spawn.mockReturnValue(child);
-  const client = new AntigravityAcpClient(logger, { skipPermissions: projectMemory }, undefined, projectMemory);
+  const client = new AntigravityAcpClient(logger, { skipPermissions });
   return { child, client, writes };
 }
 afterEach(() => {
   vi.useRealTimers();
-  vi.restoreAllMocks();
-  vi.unstubAllEnvs();
   vi.clearAllMocks();
 });
 describe('Antigravity ACP JSON-RPC transport', () => {
@@ -59,42 +54,14 @@ describe('Antigravity ACP JSON-RPC transport', () => {
     expect(client.version).toBe('1.5.10');
     await client.close();
   });
-  it('uses a temporary ACP permission profile and a scoped bridge token for project memory', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-memory-'));
-    vi.spyOn(os, 'homedir').mockReturnValue(home);
-    vi.stubEnv('API_SECRET', 'owner-secret');
-    vi.stubEnv('LUCKAGENT_API_SECRET', undefined);
-    const state = path.join(home, '.gemini', 'antigravity-cli');
-    fs.mkdirSync(state, { recursive: true });
-    const original = JSON.stringify({ permissions: { deny: ['command(example)'] } });
-    fs.writeFileSync(path.join(state, 'settings.json'), original);
+  it('passes the existing bot permission preference to the CLI', async () => {
     const { client, child, writes } = fixture(true);
-    try {
-      const start = client.start();
-      child.stdout.write(JSON.stringify({ id: writes[0].id, result: { protocolVersion: 1 } }) + '\n');
-      await start;
-      const [, args, { env }] = mocks.spawn.mock.lastCall!;
-      expect(args).toContain('--sandbox');
-      expect(args).not.toContain('--dangerously-skip-permissions');
-      expect(env.API_SECRET).not.toBe('owner-secret');
-      expect(env.LUCKAGENT_API_SECRET).toBe(env.API_SECRET);
-      const overlay = path.join(state, args[args.indexOf('--cli_dir_name') + 1]);
-      const settings = JSON.parse(fs.readFileSync(path.join(overlay, 'settings.json'), 'utf8'));
-      expect(settings.permissions.allow).toEqual([
-        'mcp(luckagent_project_memory/read_note)', 'mcp(luckagent_project_memory/save_note)',
-      ]);
-      expect(settings.permissions.deny).toEqual(expect.arrayContaining([
-        'command(example)', 'unsandboxed(*)', `read_file(${path.join(home, '.claude', 'projects')})`,
-      ]));
-      expect(fs.readFileSync(path.join(state, 'settings.json'), 'utf8')).toBe(original);
-      child.emit('close', 0);
-      expect(fs.existsSync(overlay)).toBe(false);
-    } finally {
-      await client.close();
-      fs.rmSync(home, { recursive: true, force: true });
-    }
+    const start = client.start();
+    child.stdout.write(JSON.stringify({ id: writes[0].id, result: { protocolVersion: 1 } }) + '\n');
+    await start;
+    expect(mocks.spawn.mock.lastCall?.[1]).toEqual(['acp', '--sandbox', '--dangerously-skip-permissions']);
+    await client.close();
   });
-
   it('handles fragmented UTF-8 requests, emits disconnections and rejects pending work', async () => {
     const { child, client, writes } = fixture();
     const start = client.start();

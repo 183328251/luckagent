@@ -1,55 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 import type { Logger } from '../../utils/logger.js';
 import type { AntigravityBotConfig } from '../../config.js';
 import { resolveAntigravityPath } from './executor.js';
-import { bridgeAgentToken } from '../../utils/bridge-agent-auth.js';
-import { CODEX_MEMORY_SERVER, privateMemoryPaths } from '../codex/project-memory.js';
-
-function memorySettingsDirectory(stateDir: string): string {
-  let settings: Record<string, unknown> & {
-    permissions?: { allow?: string[]; deny?: string[]; ask?: string[] };
-  } = {};
-  try {
-    settings = JSON.parse(readFileSync(path.join(stateDir, 'settings.json'), 'utf8'));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Unable to load Antigravity permission settings');
-  }
-  const permissions = settings.permissions ?? {};
-  const overlayRoot = path.join(stateDir, 'luckagent-private');
-  mkdirSync(overlayRoot, { recursive: true, mode: 0o700 });
-  const dir = mkdtempSync(path.join(overlayRoot, 'acp-'));
-  try {
-    const protectedPaths = [
-      ...privateMemoryPaths(), overlayRoot,
-      ...['brain', 'implicit', 'history.jsonl', 'log', 'cli.log', 'conversation_summaries.db',
-        'conversation_summaries.db-wal', 'conversation_summaries.db-shm'].map(name => path.join(stateDir, name)),
-      path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
-    ];
-    writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
-      ...settings,
-      toolPermission: 'request-review',
-      permissions: {
-        ...permissions,
-        allow: [...new Set([
-          ...(permissions.allow ?? []), `mcp(${CODEX_MEMORY_SERVER}/read_note)`, `mcp(${CODEX_MEMORY_SERVER}/save_note)`,
-        ])],
-        deny: [...new Set([
-          ...(permissions.deny ?? []), 'unsandboxed(*)',
-          ...protectedPaths.map(dir => `read_file(${dir})`),
-        ])],
-      },
-    }), { mode: 0o600 });
-    return dir;
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
-}
 
 export interface RpcNotification {
   method: string;
@@ -75,7 +29,6 @@ export class AntigravityAcpClient extends EventEmitter {
     private logger: Logger,
     private config: AntigravityBotConfig = {},
     private cwd?: string,
-    private projectMemory = false,
   ) {
     super();
   }
@@ -95,36 +48,13 @@ export class AntigravityAcpClient extends EventEmitter {
 
   private async initialize(): Promise<void> {
     const args = ['acp', '--sandbox'];
-    const env = { ...process.env };
-    let settingsDir: string | undefined;
-    if (this.projectMemory) {
-      const ownerSecret = env.LUCKAGENT_API_SECRET || env.API_SECRET;
-      if (!ownerSecret) throw new Error('Private project memory requires an authenticated bridge API');
-      env.API_SECRET = env.LUCKAGENT_API_SECRET = bridgeAgentToken(ownerSecret);
-      env.LUCKAGENT_URL ||= `http://localhost:${env.API_PORT || env.LUCKAGENT_API_PORT || '9100'}`;
-      // ACP loads permissions from its CLI settings directory. The TUI's --settings override does not apply.
-      const stateDir = path.join(os.homedir(), '.gemini', 'antigravity-cli');
-      settingsDir = memorySettingsDirectory(stateDir);
-      args.push('--cli_dir_name', path.relative(stateDir, settingsDir));
-    } else if (this.config.skipPermissions) args.push('--dangerously-skip-permissions');
-    const removeSettings = () => {
-      if (!settingsDir) return;
-      try { rmSync(settingsDir, { recursive: true, force: true }); }
-      catch { this.logger.warn('Could not remove the Antigravity temporary settings directory'); }
-    };
-    let child: ChildProcessWithoutNullStreams;
-    try {
-      child = spawn(resolveAntigravityPath(this.config.executable), args, {
-        env,
-        ...(this.cwd ? { cwd: this.cwd } : {}),
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: process.platform !== 'win32',
-      });
-    } catch (error) {
-      removeSettings();
-      throw error;
-    }
-    child.once('close', removeSettings);
+    if (this.config.skipPermissions) args.push('--dangerously-skip-permissions');
+    const child = spawn(resolveAntigravityPath(this.config.executable), args, {
+      env: { ...process.env },
+      ...(this.cwd ? { cwd: this.cwd } : {}),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
     this.child = child;
     let buffer = '';
     const decoder = new StringDecoder('utf8');

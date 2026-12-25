@@ -48,10 +48,8 @@ describe('Codex project memory', () => {
     const enabled = () => loadAppConfig().feishuBots.filter(bot => bot.codexMemory?.enabled).map(bot => bot.name);
     fs.writeFileSync(file, JSON.stringify(config));
     expect(enabled()).toEqual(['explicit']);
-    expect(loadAppConfig().feishuBots.some(bot => bot.antigravityMemory)).toBe(false);
     fs.writeFileSync(file, JSON.stringify({ ...config, codexProjectMemory: true }));
     expect(enabled()).toEqual(['inherits', 'legacy-disabled', 'claude', 'explicit']);
-    expect(loadAppConfig().feishuBots.every(bot => bot.antigravityMemory)).toBe(true);
     fs.writeFileSync(file, JSON.stringify({ ...config, codexProjectMemory: false }));
     expect(enabled()).toEqual([]);
   });

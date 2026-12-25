@@ -261,13 +261,13 @@ ssh -L 9100:127.0.0.1:9100 you@server
 
 - [模型接入](engines.md)｜[飞书应用配置指南](feishu-app-setup.md)｜[定时任务](scheduling.md)｜[常见问题排查](troubleshooting.md#管理台打不开或登录失败)
 
-### Codex / Antigravity 私有项目记忆
+### Codex 私有项目记忆
 
-在 `bots.json` 顶层设置 `"codexProjectMemory": true`，任何 bot 使用 Codex 或 Antigravity（agy）时都会接入自己的私有项目记忆，包括引擎切换、会话覆盖和团队成员执行。Claude 使用原生 Auto-Memory。同一个 bot 在工作目录一致时，三个引擎使用同一份记忆。agy 通过 ACP 接入记忆工具，并在全局开关开启时使用独立权限配置和终端沙箱。全局值优先于旧的单个 bot 试点设置。保存后重启桥接生效。
+在 `bots.json` 顶层设置 `"codexProjectMemory": true` 后，bot 使用 Codex 时会接入自己的私有项目记忆，包括引擎切换、会话覆盖和团队成员执行。Claude 使用原生 Auto-Memory。同一个 bot 在工作目录一致时，Claude 和 Codex 使用同一份记忆。全局值优先于旧的单个 bot 试点设置。保存后重启桥接生效。
 
-启用需要已配置 `API_SECRET`，同一个项目记忆目录只能有一个启用的 bot。Codex 会在新开或恢复线程时读取该工作目录对应的现有 `MEMORY.md` 索引，按需调用项目记忆工具读取和写入正文。Antigravity 会在每轮加载该索引，并使用同一套记忆工具。管理台使用同一目录，并记录两个引擎的实际召回。
+启用需要已配置 `API_SECRET`，同一个项目记忆目录只能有一个启用的 bot。Codex 在新开或恢复线程时读取工作目录对应的 `MEMORY.md` 索引，按需调用项目记忆工具读取和写入正文。管理台使用同一目录并统计实际召回。
 
-任一 bot 启用后，本桥接的 Codex 执行器都会限制对私有记忆路径的直接访问。全局开启时，Antigravity 执行器也应用该限制，并要求终端在沙箱中运行。只有启用的 bot 会获得绑定到自己的记忆工具。管理界面使用管理员凭据，Codex 和 Antigravity 工具进程使用受限的桥接凭据。Claude 或其他外部工具的权限由各自的运行环境管理。
+任一 bot 启用后，本桥接的 Codex 执行器都会限制对私有记忆路径的直接访问。只有启用的 bot 会获得绑定到自己的记忆工具。管理界面使用管理员凭据，Codex 工具进程使用受限的桥接凭据。Antigravity（agy）使用自己的会话上下文和权限设置。
 
 ### 本地 Codex 兼容
 

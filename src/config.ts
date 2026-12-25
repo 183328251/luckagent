@@ -79,8 +79,6 @@ export interface BotConfigBase {
   name: string;
   /** Runtime-only validation shared by Codex executors when any bot opts in. */
   codexMemory?: { isolated: boolean; enabled: boolean };
-  /** Apply the global project-memory policy to the Antigravity runtime. */
-  antigravityMemory?: boolean;
   reimbursementPrint?: import('./modules/reimbursement-print/types.js').ReimbursementPrintConfig;
   description?: string;
   specialties?: string[];
@@ -465,7 +463,7 @@ export interface PeerJsonEntry {
 export interface BotsJsonNewFormat {
   modelConnections?: ModelConnection[];
   defaultModelConnection?: string;
-  /** Use private project memory whenever a bot runs on Codex or Antigravity. */
+  /** Use private project memory whenever a bot runs on Codex. */
   codexProjectMemory?: boolean;
   feishuBots?: FeishuBotJsonEntry[];
   peers?: PeerJsonEntry[];
@@ -525,7 +523,6 @@ export function loadAppConfig(): AppConfig {
         const unique = directories[index].every(dir => owners.get(dir) === 1);
         const requested = memoryRequested[index] === true;
         bot.codexMemory = { isolated: true, enabled: unique && requested };
-        bot.antigravityMemory = codexProjectMemory === true;
         if (!unique && requested) {
           console.warn(`[config] Project memory disabled for bot ${bot.name}: the workdir maps to a shared memory directory.`);
         }
