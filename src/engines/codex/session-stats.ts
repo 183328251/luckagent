@@ -24,14 +24,26 @@ function findSessionFile(root: string, sessionId: string): string | undefined {
   return undefined;
 }
 
+/** Locate a Codex rollout without reading any of its contents. */
+export function findCodexSessionFile(
+  sessionId: string | undefined,
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+): string | undefined {
+  if (!sessionId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) return undefined;
+  try {
+    return findSessionFile(path.join(codexHome, 'sessions'), sessionId);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Read actual runtime metadata, keeping only the most recent turn's token snapshot. */
 export async function readCodexSessionStats(
   sessionId: string | undefined,
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
 ): Promise<CodexSessionStats> {
-  if (!sessionId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) return {};
   try {
-    const file = findSessionFile(path.join(codexHome, 'sessions'), sessionId);
+    const file = findCodexSessionFile(sessionId, codexHome);
     if (!file) return {};
     const stats: CodexSessionStats = {};
     const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });

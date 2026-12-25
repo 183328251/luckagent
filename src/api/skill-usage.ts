@@ -1,7 +1,7 @@
 /**
- * Skill usage stats — mined from Claude Code session transcripts.
+ * Skill usage stats from Claude/Codex transcripts and recorded Antigravity tool calls.
  *
- * Bots use a skill in two ways, both visible as assistant `tool_use` blocks
+ * In Claude Code, both forms appear as assistant `tool_use` blocks
  * in their `.jsonl` transcripts under ~/.claude/projects/<sanitized cwd>/:
  *   - the `Skill` tool (`{name: "Skill", input: {skill}}`);
  *   - directly — `cat .claude/skills/<name>/SKILL.md`, running
@@ -15,16 +15,20 @@
  * (assistant lines inherit the most recent one in the same file).
  *
  * Scanning is incremental (byte offsets per append-only file). Uses are
- * cached in ~/.luckagent/skill-usage-cache.json keyed by turn+skill, which
+ * cached by turn+skill, which
  * de-dupes history copied into forked sessions and keeps stats after Claude
  * Code's transcript cleanup (cleanupPeriodDays) deletes old files.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { skillsInToolUse } from '../utils/skill-usage.js';
+export { skillsInToolUse } from '../utils/skill-usage.js';
 
 export interface SkillUse {
   skill: string;
+  /** Live events know their bot directly. Transcript-only events use cwd. */
+  botName?: string;
   cwd: string;
   sessionId: string;
   /** epoch ms of the first touch in the turn */
@@ -40,6 +44,7 @@ export interface FileState {
   offset: number;
   /** promptId of the last user line before `offset` — the turn in progress. */
   promptId: string | null;
+  turnCwd?: string;
   /** First record timestamp / cwd — bound per-bot coverage. Kept after the file is deleted. */
   firstTs: number | null;
   cwd: string | null;
@@ -61,7 +66,16 @@ export type UsageCache = TranscriptCache<SkillUse> & { version: 2 };
  */
 export interface LineCollector<U> {
   markers: Buffer[];
-  collect(line: string, promptId: string | null, uses: Record<string, U>): void;
+  collect?(line: string, promptId: string | null, uses: Record<string, U>): void;
+  /** Native transcripts carry turn IDs and working directories in their own records. */
+  native?: (line: string, state: NativeScanState, uses: Record<string, U>) => void;
+}
+
+interface NativeScanState {
+  promptId: string | null;
+  turnCwd?: string;
+  cwd: string | null;
+  sessionId: string;
 }
 
 export interface SkillUsageStat {
@@ -86,25 +100,10 @@ export interface SkillUsageSnapshot {
 
 const SKILL_MARKERS = ['"name":"Skill"', '.claude/skills/'];
 const PROMPT_ID = Buffer.from('"promptId":"');
-const SKILL_PATH_RE = /\.claude\/skills\/([A-Za-z0-9][\w.-]*)/g;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function emptyCache(): UsageCache {
   return { version: 2, files: {}, uses: {} };
-}
-
-/** Skills a single tool_use block touches. Exported for tests. */
-export function skillsInToolUse(block: any): Array<{ skill: string; viaTool: boolean }> {
-  if (block?.type !== 'tool_use') return [];
-  const out = new Map<string, boolean>();
-  if (block.name === 'Skill' && typeof block.input?.skill === 'string' && block.input.skill) {
-    out.set(block.input.skill, true);
-  }
-  const text = JSON.stringify(block.input ?? '');
-  for (const m of text.matchAll(SKILL_PATH_RE)) {
-    if (!out.has(m[1])) out.set(m[1], false);
-  }
-  return [...out].map(([skill, viaTool]) => ({ skill, viaTool }));
 }
 
 /** Record skill uses found on one assistant line into `uses`. Exported for tests. */
@@ -171,12 +170,12 @@ function readFileHead(file: string): { firstTs: number | null; cwd: string | nul
 async function scanFileFrom<U>(
   file: string,
   start: number,
-  promptId: string | null,
+  state: NativeScanState,
   uses: Record<string, U>,
   collector: LineCollector<U>,
-): Promise<{ offset: number; promptId: string | null }> {
+): Promise<{ offset: number; promptId: string | null; turnCwd?: string }> {
+  if (collector.native) return scanNativeFile(file, start, state, uses, collector.markers, collector.native);
   let offset = start;
-  let pid = promptId;
   let pending: Buffer[] = [];
   const stream = fs.createReadStream(file, { start, highWaterMark: 1024 * 1024 });
   for await (const chunk of stream as AsyncIterable<Buffer>) {
@@ -190,19 +189,52 @@ async function scanFileFrom<U>(
     offset += complete.length;
     // Cheap byte-level prefilter: most chunks touch nothing of interest — just carry the turn forward.
     if (!collector.markers.some((m) => complete.indexOf(m) !== -1)) {
-      pid = lastPromptIdIn(complete) ?? pid;
+      state.promptId = lastPromptIdIn(complete) ?? state.promptId;
       continue;
     }
     for (const line of complete.toString('utf8').split('\n')) {
       if (line.includes('"type":"user"')) {
         const m = line.match(/"promptId":"([^"]+)"/);
-        if (m) pid = m[1];
-      } else {
-        collector.collect(line, pid, uses);
-      }
+        if (m) state.promptId = m[1];
+      } else collector.collect?.(line, state.promptId, uses);
     }
   }
-  return { offset, promptId: pid };
+  return { offset, promptId: state.promptId, turnCwd: state.turnCwd };
+}
+
+/** Native rollouts can contain base64 image records far larger than a tool call. */
+async function scanNativeFile<U>(
+  file: string,
+  start: number,
+  state: NativeScanState,
+  uses: Record<string, U>,
+  markers: Buffer[],
+  collect: NonNullable<LineCollector<U>['native']>,
+): Promise<{ offset: number; promptId: string | null; turnCwd?: string }> {
+  const maxRecordBytes = 1024 * 1024;
+  let offset = start;
+  let pendingBytes = 0;
+  let pending: Buffer[] = [];
+  const stream = fs.createReadStream(file, { start, highWaterMark: 1024 * 1024 });
+  for await (const chunk of stream as AsyncIterable<Buffer>) {
+    for (let from = 0; from < chunk.length;) {
+      const newline = chunk.indexOf(0x0a, from);
+      const end = newline === -1 ? chunk.length : newline;
+      pendingBytes += end - from;
+      if (pendingBytes <= maxRecordBytes) pending.push(chunk.subarray(from, end));
+      else pending = [];
+      if (newline === -1) break;
+      if (pending.length) {
+        const record = pending.length === 1 ? pending[0] : Buffer.concat(pending);
+        if (markers.some(marker => record.includes(marker))) collect(record.toString('utf8'), state, uses);
+      }
+      offset += pendingBytes + 1;
+      pendingBytes = 0;
+      pending = [];
+      from = newline + 1;
+    }
+  }
+  return { offset, promptId: state.promptId, turnCwd: state.turnCwd };
 }
 
 function listJsonl(root: string): string[] {
@@ -247,10 +279,16 @@ export async function scanTranscriptsWith<U, C extends TranscriptCache<U>>(
     if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
     // Transcripts are append-only; a shrunk file was rewritten → rescan whole.
     const resume = prev && st.size >= prev.offset;
-    const head = resume ? { firstTs: prev.firstTs, cwd: prev.cwd } : readFileHead(file);
+    const head = resume && prev.cwd ? { firstTs: prev.firstTs, cwd: prev.cwd } : readFileHead(file);
+    const state: NativeScanState = {
+      promptId: resume ? prev.promptId : null,
+      turnCwd: resume ? prev.turnCwd : undefined,
+      cwd: head.cwd,
+      sessionId: path.basename(file, '.jsonl').match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1] ?? file,
+    };
     try {
-      const r = await scanFileFrom(file, resume ? prev.offset : 0, resume ? prev.promptId : null, cache.uses, collector);
-      cache.files[file] = { size: st.size, mtimeMs: st.mtimeMs, offset: r.offset, promptId: r.promptId, ...head };
+      const cursor = await scanFileFrom(file, resume ? prev.offset : 0, state, cache.uses, collector);
+      cache.files[file] = { size: st.size, mtimeMs: st.mtimeMs, ...cursor, ...head };
     } catch {
       /* unreadable right now — retry next scan */
     }
@@ -279,7 +317,7 @@ export function aggregateUsage(
 ): Record<string, Record<string, SkillUsageStat>> {
   const acc = new Map<string, { stat: SkillUsageStat; sessions: Set<string>; last: number }>();
   for (const u of uses) {
-    const bot = botForCwd(u.cwd, bots);
+    const bot = botForSkillUse(u, bots);
     if (!bot) continue;
     const key = `${bot}\u0000${u.skill}`;
     let a = acc.get(key);
@@ -388,35 +426,132 @@ export class TranscriptScanStore<U> {
   }
 }
 
-export class SkillUsageTracker {
-  private readonly store: TranscriptScanStore<SkillUse>;
+function botForSkillUse(use: SkillUse, bots: Array<{ name: string; workdir: string }>): string | null {
+  return use.botName ? bots.find(b => b.name === use.botName)?.name ?? null : botForCwd(use.cwd, bots);
+}
 
-  constructor(cachePath: string, projectsRoot: string, minIntervalMs = 60_000) {
-    this.store = new TranscriptScanStore(cachePath, projectsRoot, 2, SKILL_COLLECTOR, minIntervalMs);
+const CODEX_COLLECTOR: LineCollector<SkillUse> = {
+  markers: ['"turn_context"', '"task_started"', '"task_complete"', '"user_message"', '"custom_tool_call"', '"function_call"'].map(m => Buffer.from(m)),
+  native(line, state, uses) {
+    // Inspect the record envelope before parsing. Tool results and prompts can carry large attachments.
+    const kind = line.slice(0, 128).match(/"type"\s*:\s*"(turn_context|event_msg|response_item)"/)?.[1];
+    if (!kind) return;
+    if (kind === 'event_msg' && !/"type"\s*:\s*"(task_started|task_complete|user_message)"/.test(line.slice(0, 256))) return;
+    if (kind === 'response_item' && !/"type"\s*:\s*"(custom_tool_call|function_call)"/.test(line.slice(0, 256))) return;
+    let row;
+    try { row = JSON.parse(line); } catch { return; }
+    const payload = row.payload;
+    if (!payload) return;
+    if (kind === 'turn_context' || (kind === 'event_msg' && payload.type === 'task_started')) {
+      if (typeof payload.turn_id === 'string' && payload.turn_id !== state.promptId) {
+        state.promptId = payload.turn_id;
+        state.turnCwd = undefined;
+      }
+      if (typeof payload.cwd === 'string') state.turnCwd = payload.cwd;
+      return;
+    }
+    if (kind === 'event_msg') {
+      if (payload.type === 'task_complete') {
+        state.promptId = null;
+        state.turnCwd = undefined;
+      } else if (payload.type === 'user_message' && !state.promptId) {
+        state.promptId = `${state.sessionId}:${row.timestamp ?? ''}`;
+      }
+      return;
+    }
+    if (payload.type !== 'custom_tool_call' && payload.type !== 'function_call') return;
+    const cwd = state.turnCwd || state.cwd;
+    const ts = Date.parse(row.timestamp);
+    const turn = state.promptId || payload.call_id;
+    if (!cwd || !turn || !Number.isFinite(ts)) return;
+    const input = payload.type === 'custom_tool_call' ? payload.input : payload.arguments;
+    let parameters = input;
+    if (typeof input === 'string') {
+      try { parameters = JSON.parse(input); } catch { /* raw shell input */ }
+    }
+    for (const { skill, viaTool } of skillsInToolUse({ type: 'tool_use', name: payload.name, input: parameters })) {
+      // A copied history can repeat a turn ID. Prefer the first occurrence and keep explicit invocations.
+      const key = `codex:${turn}|${skill}`;
+      const prev = uses[key];
+      const sessionId = `codex:${state.sessionId}`;
+      uses[key] = {
+        skill, cwd: prev && prev.ts <= ts ? prev.cwd : cwd, sessionId: prev && prev.ts <= ts ? prev.sessionId : sessionId,
+        ts: Math.min(ts, prev?.ts ?? ts), viaTool: viaTool || !!prev?.viaTool,
+      };
+    }
+  },
+};
+
+const ANTIGRAVITY_COLLECTOR: LineCollector<SkillUse> = {
+  markers: [Buffer.from('"antigravity-skill-use"')],
+  native(line, _state, uses) {
+    if (!line.includes('"antigravity-skill-use"')) return;
+    let row;
+    try { row = JSON.parse(line); } catch { return; }
+    if (row.type !== 'antigravity-skill-use' || typeof row.turnId !== 'string' || typeof row.botName !== 'string' ||
+        typeof row.cwd !== 'string' || typeof row.sessionId !== 'string' || !Array.isArray(row.skills)) return;
+    const ts = Date.parse(row.timestamp);
+    if (!Number.isFinite(ts)) return;
+    for (const entry of row.skills) {
+      if (typeof entry?.skill !== 'string' || typeof entry.viaTool !== 'boolean') continue;
+      uses[`antigravity:${row.turnId}|${entry.skill}`] = {
+        skill: entry.skill, viaTool: entry.viaTool, botName: row.botName, cwd: row.cwd,
+        sessionId: `antigravity:${row.sessionId || row.turnId}`, ts,
+      };
+    }
+  },
+};
+
+export class SkillUsageTracker {
+  private readonly stores: TranscriptScanStore<SkillUse>[];
+
+  constructor(cachePath: string, projectsRoot: string, minIntervalMs = 60_000, native?: {
+    codexRoot: string;
+    antigravityRoot: string;
+  }) {
+    this.stores = [new TranscriptScanStore(cachePath, projectsRoot, 2, SKILL_COLLECTOR, minIntervalMs)];
+    if (native) {
+      const dir = path.dirname(cachePath);
+      this.stores.push(
+        new TranscriptScanStore(path.join(dir, 'skill-usage-codex-cache.json'), native.codexRoot, 1, CODEX_COLLECTOR, minIntervalMs),
+        new TranscriptScanStore(path.join(dir, 'skill-usage-antigravity-cache.json'), native.antigravityRoot, 1, ANTIGRAVITY_COLLECTOR, minIntervalMs),
+      );
+    }
   }
 
-  refresh(): Promise<void> {
-    return this.store.refresh();
+  async refresh(): Promise<void> {
+    await Promise.all(this.stores.map(store => store.refresh()));
   }
 
   /** Individual uses since `since`, attributed to bots (for windowed views like the dashboard). */
   usesSince(bots: Array<{ name: string; workdir: string }>, since: number): Array<{ bot: string; skill: string; ts: number }> {
     const out: Array<{ bot: string; skill: string; ts: number }> = [];
-    for (const u of Object.values(this.store.load().uses)) {
-      if (u.ts < since) continue;
-      const bot = botForCwd(u.cwd, bots);
-      if (bot) out.push({ bot, skill: u.skill, ts: u.ts });
+    for (const store of this.stores) {
+      for (const u of Object.values(store.load().uses)) {
+        if (u.ts < since) continue;
+        const bot = botForSkillUse(u, bots);
+        if (bot) out.push({ bot, skill: u.skill, ts: u.ts });
+      }
     }
     return out;
   }
 
   snapshot(bots: Array<{ name: string; workdir: string }>): SkillUsageSnapshot {
-    const { cache, scanning, lastScanAt } = this.store.current();
+    const states = this.stores.map(store => store.current());
+    const uses = states.flatMap(({ cache }) => Object.values(cache.uses));
+    // Live records carry exact bot identities, even when bots share a directory.
+    const coverage = coverageByBot(states.slice(0, 2).flatMap(({ cache }) => Object.values(cache.files)), bots);
+    for (const use of uses) {
+      const bot = botForSkillUse(use, bots);
+      if (!bot) continue;
+      const timestamp = new Date(use.ts).toISOString();
+      if (!coverage[bot] || timestamp < coverage[bot]) coverage[bot] = timestamp;
+    }
     return {
-      scanning,
-      lastScanAt,
-      coverage: coverageByBot(Object.values(cache.files), bots),
-      usage: aggregateUsage(Object.values(cache.uses), bots),
+      scanning: states.some(state => state.scanning),
+      lastScanAt: states.flatMap(state => state.lastScanAt ? [state.lastScanAt] : []).sort().at(-1) ?? null,
+      coverage,
+      usage: aggregateUsage(uses, bots),
     };
   }
 }

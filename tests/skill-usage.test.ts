@@ -10,6 +10,7 @@ import {
   emptyCache,
   scanTranscripts,
   skillsInToolUse,
+  SkillUsageTracker,
   type SkillUse,
 } from '../src/api/skill-usage.js';
 
@@ -164,5 +165,48 @@ describe('aggregateUsage', () => {
         'ufs-poster': { total: 3, last7d: 1, last30d: 2, sessions: 2, direct: 2, lastUsedAt: new Date(now - day).toISOString() },
       },
     });
+  });
+});
+
+describe('Codex skill usage', () => {
+  it('backfills actual calls and resumes an unfinished turn without duplicate counts', async () => {
+    const root = tmp();
+    const codexRoot = join(root, 'codex');
+    const dateDir = join(codexRoot, '2026', '12', '25');
+    mkdirSync(dateDir, { recursive: true });
+    const file = join(dateDir, 'rollout-test-11111111-2222-4333-8444-555555555555.jsonl');
+    const now = new Date().toISOString();
+    const record = (type: string, payload: object) => JSON.stringify({ timestamp: now, type, payload }) + '\n';
+    const call = (type: string, input: string) => record('response_item', {
+      type, name: 'exec_command', [type === 'function_call' ? 'arguments' : 'input']: input,
+    });
+    const makeTracker = () => new SkillUsageTracker(join(root, 'claude-cache.json'), join(root, 'claude'), 60_000, {
+      codexRoot, antigravityRoot: join(root, 'antigravity'),
+    });
+    const bots = [{ name: 'one', workdir: '/p/ufs' }, { name: 'two', workdir: '/p/two' }];
+    writeFileSync(file,
+      record('session_meta', { cwd: '/p/ufs' }) +
+      record('event_msg', { type: 'task_started', turn_id: 'one' }) +
+      record('turn_context', { turn_id: 'one', cwd: '/p/two' }) +
+      record('response_item', { type: 'message', content: 'x'.repeat(2 * 1024 * 1024) + '.claude/skills/uncalled/SKILL.md' }) +
+      call('function_call', JSON.stringify({ command: 'cat .claude/skills/check/SKILL.md' })) +
+      call('custom_tool_call_output', '.claude/skills/output-only/SKILL.md'),
+    );
+    const tracker = makeTracker();
+    await tracker.refresh();
+    expect(tracker.usesSince(bots, 0)).toEqual([{ bot: 'two', skill: 'check', ts: Date.parse(now) }]);
+
+    const second = call('custom_tool_call', 'python .claude/skills/check/scripts/check.py');
+    appendFileSync(file, second.slice(0, 80));
+    await tracker.refresh();
+    appendFileSync(file, second.slice(80) +
+      record('event_msg', { type: 'task_started', turn_id: 'two' }) +
+      record('turn_context', { turn_id: 'two', cwd: '/p/two' }) +
+      call('custom_tool_call', 'cat .claude/skills/check/SKILL.md'),
+    );
+    const reloaded = makeTracker();
+    await reloaded.refresh();
+    expect(reloaded.snapshot(bots).usage).toMatchObject({ two: { check: { total: 2, sessions: 1 } } });
+    expect(reloaded.usesSince(bots, 0)).toHaveLength(2);
   });
 });

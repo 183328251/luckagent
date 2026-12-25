@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { MessageBridge } from '../src/bridge/message-bridge.js';
 import { _resetScanCache, transcriptPathFor } from '../src/bridge/session-rollover.js';
+import { PersistentCodexExecutor } from '../src/engines/codex/persistent-executor.js';
 import type { BotConfigBase } from '../src/config.js';
 
 /**
@@ -190,6 +191,38 @@ describe('maybeRolloverSession (shared orchestration)', () => {
 });
 
 describe('executeApiTask (scheduled daily report / API tasks) honours rollover', () => {
+  it.each([true, false])('checks the live Codex thread before a size rollover (%s)', async (canDetach) => {
+    const cwd = path.join(tmp, 'proj');
+    const bridge = makeBridge(cwd);
+    const chatId = 'chat-codex';
+    const folder = path.join(os.homedir(), '.codex', 'sessions', '2026', '12', '25');
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, `rollout-test-${SID}.jsonl`);
+    fs.writeFileSync(file, '');
+    fs.truncateSync(file, 400_000_000);
+    bridge.sessionManager.setSessionEngine(chatId, 'codex');
+    bridge.sessionManager.setSessionId(chatId, SID, 'codex');
+    bridge.sessionRegistry = {
+      findByChatId: () => ({ id: 'reg-1' }),
+      getMessages: () => [{ role: 'assistant', text: '上次结果', timestamp: 2 }],
+    };
+    const detach = vi.spyOn(PersistentCodexExecutor.prototype, 'detachForRollover').mockReturnValue(canDetach);
+    const start = vi.fn(async () => { throw new Error('test stops before starting the engine'); });
+    bridge.runOneTurn = start;
+    try {
+      await bridge.executeApiTask({ prompt: '继续做', chatId });
+      expect(detach).toHaveBeenCalledWith(chatId, SID);
+      expect(start).toHaveBeenCalledWith(chatId, 'codex', expect.objectContaining({
+        freshSession: canDetach,
+        prompt: canDetach ? expect.stringContaining('记录已达到自动换新阈值（约 400 MB）') : '继续做',
+      }));
+      expect(bridge.releaseChatExecutor).not.toHaveBeenCalled();
+      expect(bridge.sessionManager.getSession(chatId).sessionId).toBe(canDetach ? undefined : SID);
+    } finally {
+      bridge.destroy();
+    }
+  });
+
   it('passes freshSession=true and prepends the handoff block to the task prompt', async () => {
     const cwd = path.join(tmp, 'proj');
     writeTranscript(cwd, 5 * H, true);

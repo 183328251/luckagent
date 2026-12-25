@@ -708,6 +708,20 @@ export class PersistentCodexExecutor extends EventEmitter {
     for (const scope of [...this.scopes.values()])
       if (scope.options.apiContext?.chatId === chatId) await this.releaseThread(scope.id);
   }
+  /** Detach only the idle foreground thread. Unlike /reset, leave goals and jobs alone. */
+  detachForRollover(chatId: string, sessionId: string): boolean {
+    const scope = this.scopes.get(sessionId);
+    const goal = this.goals.get(chatId)?.goal;
+    if (this.loading.has(sessionId) || scope?.turnId || scope?.foreground || scope?.question ||
+        (goal && (goal.status === 'active' || goal.status === 'paused'))) return false;
+    if (scope) {
+      this.scopes.delete(sessionId);
+      void this.client.call('thread/unsubscribe', { threadId: sessionId })
+        .catch(err => this.logger.warn({ err, sessionId }, 'Cannot detach idle Codex thread'));
+    }
+    return true;
+  }
+
   async releaseThread(sessionId?: string): Promise<void> {
     if (!sessionId) return;
     const scope = this.scopes.get(sessionId);

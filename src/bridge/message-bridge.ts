@@ -3725,25 +3725,30 @@ export class MessageBridge {
       });
       this.logger.debug({ chatId, source, ...decision, transcriptPath: undefined }, 'session rollover check');
       if (!decision.rollover) return { rolledOver: false };
+      if (engineName === 'codex') {
+        const executor = this.executorForEngine(chatId, engineName);
+        if (executor instanceof PersistentCodexExecutor &&
+            (!session.sessionId || !executor.detachForRollover(chatId, session.sessionId))) return { rolledOver: false };
+      }
       // Team member tasks are self-contained (the task carries its own brief),
       // and the handoff wording is written for user chats — skip it there.
       const handoffReminder = isTeamMemberChat(chatId)
         ? undefined
-        : this.buildHandoffReminder(chatId, decision.idleMs ?? 0, decision.reason, decision.contextTokens);
+        : this.buildHandoffReminder(chatId, decision.idleMs ?? 0, decision.reason, decision.contextTokens, decision.transcriptBytes);
       const previousSessionId = this.sessionManager.rolloverSession(chatId);
       try {
-        await this.releaseChatExecutor(chatId, `${decision.reason}-rollover`);
+        if (engineName !== 'codex') await this.releaseChatExecutor(chatId, `${decision.reason}-rollover`);
       } catch (err) {
         this.logger.warn({ err, chatId }, 'rollover: failed to release persistent executor');
       }
       const idleHours = Math.round(((decision.idleMs ?? 0) / 3_600_000) * 10) / 10;
-      this.logger.info({ chatId, source, previousSessionId, idleHours, reason: decision.reason, contextTokens: decision.contextTokens, handoff: !!handoffReminder }, `session rolled over: ${decision.reason}`);
+      this.logger.info({ chatId, source, previousSessionId, idleHours, reason: decision.reason, contextTokens: decision.contextTokens, transcriptBytes: decision.transcriptBytes, handoff: !!handoffReminder }, `session rolled over: ${decision.reason}`);
       this.audit.log({
         event: 'session_rollover',
         botName: this.config.name,
         chatId,
         userId,
-        meta: { source, previousSessionId, idleHours, reason: decision.reason, ...(decision.contextTokens !== undefined ? { contextTokens: decision.contextTokens } : {}), handoff: !!handoffReminder },
+        meta: { source, previousSessionId, idleHours, reason: decision.reason, transcriptBytes: decision.transcriptBytes, ...(decision.contextTokens !== undefined ? { contextTokens: decision.contextTokens } : {}), handoff: !!handoffReminder },
       });
       return { rolledOver: true, handoffReminder };
     } catch (err) {
@@ -3756,7 +3761,7 @@ export class MessageBridge {
    * [design-note T] 从 SessionRegistry 取本群最近几轮（只含真正到达 bot 的回合）
    * 渲染成交接块。没有 registry / 没有记录 → undefined（新会话照开，只是不带交接）。
    */
-  private buildHandoffReminder(chatId: string, idleMs: number, reason?: string, contextTokens?: number): string | undefined {
+  private buildHandoffReminder(chatId: string, idleMs: number, reason?: string, contextTokens?: number, transcriptBytes?: number): string | undefined {
     if (!this.sessionRegistry) return undefined;
     try {
       const record = this.sessionRegistry.findByChatId(chatId, this.config.name);
@@ -3764,7 +3769,7 @@ export class MessageBridge {
       const turns: HandoffTurn[] = this.sessionRegistry
         .getMessages(record.id)
         .map(m => ({ role: m.role, text: m.text, timestamp: m.timestamp }));
-      return renderHandoffReminder({ turns, idleMs, reason, contextTokens });
+      return renderHandoffReminder({ turns, idleMs, reason, contextTokens, transcriptBytes });
     } catch (err) {
       this.logger.warn({ err, chatId }, 'rollover: failed to build handoff reminder');
       return undefined;

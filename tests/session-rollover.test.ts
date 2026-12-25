@@ -53,6 +53,33 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+describe('Codex transcript rollover', () => {
+  it('uses byte size and idle time without reading the rollout or interrupting a goal', () => {
+    const codexHome = path.join(home, 'custom-codex');
+    const folder = path.join(codexHome, 'sessions', '2026', '12', '25');
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, `rollout-test-${sid}.jsonl`);
+    fs.writeFileSync(file, '');
+    const now = Date.now();
+    const opts = { cwd, sessionId: sid, engine: 'codex', now, env: { CODEX_HOME: codexHome } };
+
+    fs.truncateSync(file, 99_999_999);
+    fs.utimesSync(file, new Date(now - 4 * H), new Date(now - 4 * H));
+    expect(decideRollover(opts)).toMatchObject({ rollover: false, reason: 'transcript-small' });
+
+    fs.truncateSync(file, 100_000_000);
+    fs.utimesSync(file, new Date(now - H), new Date(now - H));
+    expect(decideRollover(opts)).toMatchObject({ rollover: false, reason: 'not-idle' });
+    fs.utimesSync(file, new Date(now - 4 * H), new Date(now - 4 * H));
+    expect(decideRollover(opts)).toMatchObject({ rollover: true, reason: 'codex-idle-size' });
+
+    fs.truncateSync(file, 400_000_000);
+    fs.utimesSync(file, new Date(now), new Date(now));
+    expect(decideRollover(opts)).toMatchObject({ rollover: true, reason: 'codex-hard-size' });
+    expect(decideRollover({ ...opts, hasActiveGoal: true }).reason).toBe('active-goal');
+  });
+});
+
 describe('env knobs', () => {
   it('idle threshold defaults to 3h and honours a numeric override', () => {
     expect(rolloverIdleMs({})).toBe(DEFAULT_ROLLOVER_IDLE_MS);
@@ -118,7 +145,7 @@ describe('decideRollover', () => {
     expect(decideRollover({ cwd, sessionId: undefined, engine: 'claude', homeDir: home, env: {} }).reason).toBe(
       'no-session',
     );
-    expect(decideRollover({ cwd, sessionId: sid, engine: 'codex', homeDir: home, env: {} }).reason).toBe('engine');
+    expect(decideRollover({ cwd, sessionId: sid, engine: 'antigravity', homeDir: home, env: {} }).reason).toBe('engine');
     // deepseek / minimax 跑在 Claude 运行时，同样参与
     expect(decideRollover({ cwd, sessionId: sid, engine: 'deepseek', homeDir: home, env: {} }).rollover).toBe(true);
     expect(decideRollover({ cwd, sessionId: sid, engine: 'minimax', homeDir: home, env: {} }).rollover).toBe(true);

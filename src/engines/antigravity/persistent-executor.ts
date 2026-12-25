@@ -10,6 +10,7 @@ import { AsyncQueue } from '../../utils/async-queue.js';
 import type { ExecutionHandle, ExecutorOptions, SDKMessage } from '../claude/executor.js';
 import { AntigravityAcpClient, type RpcRequest, type RpcNotification } from './acp-client.js';
 import { buildAntigravityPrompt } from './executor.js';
+import { AntigravitySkillTurn } from './skill-usage.js';
 
 function imageMimeType(bytes: Buffer): string | undefined {
   const header = bytes.toString('hex', 0, 8);
@@ -37,6 +38,7 @@ interface Turn {
   abort(): void;
   question?: Question;
   tools: Set<string>;
+  skills: AntigravitySkillTurn;
   subagents: Map<string, string>;
 }
 interface Session {
@@ -167,6 +169,7 @@ export class PersistentAntigravityExecutor extends EventEmitter {
       complete: false,
       cancelled: false,
       tools: new Set(),
+      skills: new AntigravitySkillTurn(),
       subagents: new Map(),
       abort: () => {
         if (turn.complete) return;
@@ -252,6 +255,8 @@ export class PersistentAntigravityExecutor extends EventEmitter {
     this.dismiss(turn);
     const session = sessionId && this.sessions.get(sessionId);
     if (session && session.active === turn) session.active = undefined;
+    const storeDir = process.env.SESSION_STORE_DIR || path.join(os.homedir(), '.luckagent');
+    turn.skills.persist(storeDir, this.config.name, turn.options.cwd, sessionId, this.logger);
     turn.queue.enqueue({
       type: 'result',
       subtype: error ? (turn.cancelled ? 'error_cancelled' : 'error_during_execution') : 'success',
@@ -322,6 +327,8 @@ export class PersistentAntigravityExecutor extends EventEmitter {
       });
     } else if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate)) {
       const id = update.toolCallId;
+      // ACP clients may send the arguments in a later update for an existing tool call.
+      turn.skills.touch(update.name, update.rawInput ?? update.locations);
       if (!turn.tools.has(id)) {
         turn.tools.add(id);
         if (/invoke_subagent|browser_subagent/.test(update.name || '')) {

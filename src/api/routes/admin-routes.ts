@@ -20,6 +20,7 @@ import { COMPAT_PROVIDERS, resolveEngineName } from '../../engines/index.js';
 import { EDITABLE_DEFAULTS, displayDefault, validateDefaultsUpdate, writeEnvUpdates } from '../env-defaults.js';
 import { physicalCwd } from '../../engines/claude/session-lister.js';
 import { SkillUsageTracker } from '../skill-usage.js';
+import { ANTIGRAVITY_SKILL_USAGE_DIR } from '../../engines/antigravity/skill-usage.js';
 import { MemoryRecallTracker } from '../memory-recall.js';
 import { buildAttention, unsetGroupSummaries } from '../attention.js';
 import { buildFeed, memoryActivity, recentMemories, skillActivity, taskBreakdown, topSkills } from '../dashboard.js';
@@ -652,7 +653,7 @@ export async function handleAdminRoutes(
 
     // Project skills never used since each bot's stats coverage began.
     const usage = skillUsageTracker().snapshot(cfgBots.map((b) => ({ name: b.name, workdir: physicalCwd(b.workdir) })));
-    const neverUsedSkills = cfgBots.flatMap((b) =>
+    const neverUsedSkills = cfgBots.filter((b) => usage.coverage[b.name]).flatMap((b) =>
       scanSkillsDir(path.join(b.workdir, '.claude', 'skills'))
         .filter((sk) => !(usage.usage[b.name]?.[sk.name]?.total))
         .map((sk) => ({ bot: b.name, skill: sk.name })),
@@ -1149,6 +1150,11 @@ function skillUsageTracker(): SkillUsageTracker {
     usageTracker = new SkillUsageTracker(
       path.join(dir, 'skill-usage-cache.json'),
       path.join(os.homedir(), '.claude', 'projects'),
+      60_000,
+      {
+        codexRoot: path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
+        antigravityRoot: path.join(dir, ANTIGRAVITY_SKILL_USAGE_DIR),
+      },
     );
   }
   return usageTracker;

@@ -79,6 +79,23 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 describe('persistent Codex runtime', () => {
+  it('detaches only finished threads at rollover and protects a paused goal', async () => {
+    expect(runtime.detachForRollover('chat', sid)).toBe(true);
+    expect(client.calls).toHaveLength(0);
+    const output = collect(runtime.startExecution(options('hello', sid)));
+    await tick();
+    expect(runtime.detachForRollover('chat', sid)).toBe(false);
+    done();
+    await output;
+    await runtime.goal(options('hello', sid), 'pause');
+    expect(runtime.detachForRollover('chat', sid)).toBe(false);
+    await runtime.goal(options('hello', sid), 'clear');
+    expect(runtime.detachForRollover('chat', sid)).toBe(true);
+    expect(client.calls.filter(call => call.method === 'thread/unsubscribe')).toEqual([
+      { method: 'thread/unsubscribe', params: { threadId: sid } },
+    ]);
+  });
+
   it('inherits global directory grants for a bot with no per-bot configuration', async () => {
     vi.stubEnv('LUCKAGENT_CODEX_WRITABLE_ROOTS', '["/Volumes/AgentBot"]');
     const output = collect(runtime.startExecution(options('hello', sid)));

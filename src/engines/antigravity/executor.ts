@@ -7,6 +7,7 @@ import type { AntigravityBotConfig, BotConfigBase } from '../../config.js';
 import type { Logger } from '../../utils/logger.js';
 import { AsyncQueue } from '../../utils/async-queue.js';
 import type { ExecutionHandle, ExecutorOptions, SDKMessage } from '../claude/executor.js';
+import { AntigravitySkillTurn } from './skill-usage.js';
 import { createAntigravityState, translateAntigravityEvent, type AntigravityEvent } from './jsonl-translator.js';
 
 export function resolveAntigravityPath(explicit?: string): string {
@@ -99,6 +100,7 @@ export class AntigravityExecutor {
   startExecution(options: ExecutorOptions): ExecutionHandle {
     const queue = new AsyncQueue<SDKMessage>();
     const state = createAntigravityState(options.sessionId);
+    const skills = new AntigravitySkillTurn();
     let stop = () => {};
     const handle: ExecutionHandle = {
       stream: queue[Symbol.asyncIterator]() as AsyncGenerator<SDKMessage>,
@@ -175,7 +177,10 @@ export class AntigravityExecutor {
     const line = (value: string) => {
       if (!value.trim()) return;
       try {
-        for (const message of translateAntigravityEvent(JSON.parse(value) as AntigravityEvent, state)) {
+        const event = JSON.parse(value) as AntigravityEvent;
+        const step = event.step_update;
+        if (step?.step_type === 'tool') skills.touch(step.tool_info?.name || step.tool_name, step.tool_info?.parameters);
+        for (const message of translateAntigravityEvent(event, state)) {
           if (message.type === 'result') terminal = message;
           else queue.enqueue(message);
         }
@@ -206,6 +211,8 @@ export class AntigravityExecutor {
       buffer += decoder.end();
       line(buffer);
       cleanup();
+      const storeDir = process.env.SESSION_STORE_DIR || path.join(os.homedir(), '.luckagent');
+      skills.persist(storeDir, this.config.name, options.cwd, state.sessionId, this.logger);
       queue.enqueue(
         options.abortController.signal.aborted
           ? fail('Antigravity execution cancelled')

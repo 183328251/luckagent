@@ -58,7 +58,7 @@ interface UsagePayload {
   usage: Record<string, Record<string, UsageStat>>;
 }
 
-type UsageState = 'active' | 'idle' | 'never';
+type UsageState = 'active' | 'idle' | 'never' | 'unknown';
 type UsageFilter = UsageState | 'all';
 
 interface ProjectRow extends SkillInfo {
@@ -77,9 +77,10 @@ const KIND_TAG: Record<SkillInfo['kind'], { color: string; label: string }> = {
   git: { color: 'green', label: 'git 检出' },
 };
 
-const STATE_LABEL: Record<UsageState, string> = { active: '近 30 天在用', idle: '30 天未用', never: '从未使用' };
+const STATE_LABEL: Record<UsageState, string> = { active: '近 30 天在用', idle: '30 天未用', never: '从未使用', unknown: '暂无统计' };
 
-const usageState = (s: UsageStat): UsageState => (s.last30d > 0 ? 'active' : s.total > 0 ? 'idle' : 'never');
+const usageState = (s: UsageStat, coverage: string | null): UsageState =>
+  s.last30d > 0 ? 'active' : s.total > 0 ? 'idle' : coverage ? 'never' : 'unknown';
 
 const fmtDate = (v: string | null) => (v ? fmt(v, 'YYYY-MM-DD') : '—');
 
@@ -123,7 +124,8 @@ export default function SkillsPage() {
     for (const b of data?.bots || []) {
       for (const s of b.skills) {
         const stat = usage?.usage[b.name]?.[s.name] || NO_USAGE;
-        rows.push({ ...s, bot: b.name, workdir: b.workdir, stat, coverageFrom: usage?.coverage[b.name] ?? null, state: usageState(stat) });
+        const coverageFrom = usage?.coverage[b.name] ?? null;
+        rows.push({ ...s, bot: b.name, workdir: b.workdir, stat, coverageFrom, state: usageState(stat, coverageFrom) });
       }
     }
     return rows;
@@ -199,7 +201,7 @@ export default function SkillsPage() {
       sorter: (a: ProjectRow, b: ProjectRow) =>
         (a.stat.lastUsedAt ? Date.parse(a.stat.lastUsedAt) : 0) - (b.stat.lastUsedAt ? Date.parse(b.stat.lastUsedAt) : 0),
       render: (_: unknown, r: ProjectRow) =>
-        r.state === 'never' ? (
+        r.state === 'unknown' ? <Tag>{STATE_LABEL.unknown}</Tag> : r.state === 'never' ? (
           <Tooltip title={r.coverageFrom ? `${r.bot} 现有会话记录从 ${fmtDate(r.coverageFrom)} 开始，此后没有用过` : undefined}>
             <div>
               <Tag>从未使用</Tag>
@@ -268,8 +270,8 @@ export default function SkillsPage() {
           <Spin size="small" /> 正在统计对话记录…{' '}
         </>
       )}
-      {earliestCoverage && `统计范围：各 bot 现有会话记录，最早从 ${fmt(earliestCoverage, 'M 月 D 日')}开始。`}
-      使用次数 = 用到该技能的对话轮数（一次请求里跑多少次脚本都只算 1 次），含 Skill 工具调用、直接读取 SKILL.md、直接运行技能脚本。
+      {earliestCoverage && `统计范围最早从 ${fmt(earliestCoverage, 'M 月 D 日')}开始。`}
+      Claude、Codex 扫描会话记录，Antigravity 统计功能上线后的工具调用。使用次数 = 用到该技能的对话轮数（一次请求里跑多少次脚本都只算 1 次），含 Skill 工具调用、直接读取 SKILL.md、直接运行技能脚本。
       {usage?.lastScanAt && `上次统计 ${fmt(usage.lastScanAt, 'HH:mm')}。`}
     </Typography.Text>
   );
@@ -389,7 +391,7 @@ export default function SkillsPage() {
             </Descriptions.Item>
             <Descriptions.Item label="统计起始">{fmtDate(detail.coverageFrom ?? null)}</Descriptions.Item>
             <Descriptions.Item label="最近使用" span={3}>
-              {detail.stat.lastUsedAt ? fmt(detail.stat.lastUsedAt, 'YYYY-MM-DD HH:mm') : '从未使用'}
+              {detail.stat.lastUsedAt ? fmt(detail.stat.lastUsedAt, 'YYYY-MM-DD HH:mm') : detail.coverageFrom ? '从未使用' : '暂无统计'}
             </Descriptions.Item>
           </Descriptions>
         )}

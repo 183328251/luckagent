@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { findCodexSessionFile } from '../engines/codex/session-stats.js';
 import { claudeProjectsDir } from '../engines/claude/session-lister.js';
 
 /**
@@ -19,12 +20,14 @@ import { claudeProjectsDir } from '../engines/claude/session-lister.js';
  * 只含真正到达 bot 的轮次）作为 <system-reminder> 交接块注入首条 prompt。
  *
  * claude / deepseek / minimax 三引擎都跑在 Claude 运行时、transcript 同在 ~/.claude/projects，因此都参与；有 goal 的会话跳过。
+ * Codex 按 rollout 大小判定，不在请求前读取旧记录内容。
  * 环境变量：LUCKAGENT_ROLLOVER_IDLE_MS（默认 3h）、LUCKAGENT_ROLLOVER_DISABLED=1 关闭。
  */
 
 export const DEFAULT_ROLLOVER_IDLE_MS = 3 * 60 * 60 * 1000;
-/** 跑在 Claude 运行时、transcript 落在 ~/.claude/projects 的引擎 */
-export const ROLLOVER_ENGINES: ReadonlySet<string> = new Set(['claude', 'deepseek', 'minimax']);
+export const ROLLOVER_ENGINES: ReadonlySet<string> = new Set(['claude', 'deepseek', 'minimax', 'codex']);
+const CODEX_IDLE_SIZE_BYTES = 100_000_000;
+const CODEX_HARD_SIZE_BYTES = 400_000_000;
 const COMPACT_MARKER = '"subtype":"compact_boundary"';
 const SCAN_CHUNK_BYTES = 1 << 20; // 1 MiB
 const HANDOFF_MAX_TURNS = 10;
@@ -33,13 +36,14 @@ const HANDOFF_MAX_LAST_REPLY_CHARS = 1500;
 
 export interface RolloverDecision {
   rollover: boolean;
-  /** 机器可读原因：disabled / no-session / engine / active-goal / no-transcript / not-idle / not-compacted / idle-compacted / context-size */
+  /** 机器可读原因：disabled / no-session / engine / active-goal / no-transcript / not-idle / transcript-small / not-compacted / idle-compacted / context-size / codex-idle-size / codex-hard-size */
   reason: string;
   idleMs?: number;
   /** 上一次调用的上下文 token 数（仅在传了 contextLimitTokens 时读取） */
   contextTokens?: number;
   compacted?: boolean;
   transcriptPath?: string;
+  transcriptBytes?: number;
 }
 
 export function rolloverIdleMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -159,7 +163,6 @@ export function transcriptHasCompaction(filePath: string): boolean {
 export interface DecideRolloverOpts {
   cwd: string;
   sessionId?: string;
-  /** 当前引擎名；只有跑在 Claude 运行时的引擎（claude/deepseek/minimax）参与判定 */
   engine?: string;
   hasActiveGoal?: boolean;
   now?: number;
@@ -180,22 +183,32 @@ export function decideRollover(opts: DecideRolloverOpts): RolloverDecision {
   if (opts.engine && !ROLLOVER_ENGINES.has(opts.engine)) return { rollover: false, reason: 'engine' };
   if (opts.hasActiveGoal) return { rollover: false, reason: 'active-goal' };
 
-  const transcriptPath = transcriptPathFor(opts.cwd, opts.sessionId, opts.homeDir);
-  let mtimeMs: number;
+  const transcriptPath = opts.engine === 'codex'
+    ? findCodexSessionFile(opts.sessionId, env.CODEX_HOME || (opts.homeDir && path.join(opts.homeDir, '.codex')))
+    : transcriptPathFor(opts.cwd, opts.sessionId, opts.homeDir);
+  if (!transcriptPath) return { rollover: false, reason: 'no-transcript' };
+  let stat: fs.Stats;
   try {
-    mtimeMs = fs.statSync(transcriptPath).mtimeMs;
+    stat = fs.statSync(transcriptPath);
   } catch {
     return { rollover: false, reason: 'no-transcript', transcriptPath };
   }
   const now = opts.now ?? Date.now();
-  const idleMs = Math.max(0, now - mtimeMs);
+  const idleMs = Math.max(0, now - stat.mtimeMs);
+  const threshold = opts.idleMs ?? rolloverIdleMs(env);
+  if (opts.engine === 'codex') {
+    const details = { idleMs, transcriptBytes: stat.size, transcriptPath };
+    if (stat.size >= CODEX_HARD_SIZE_BYTES) return { ...details, rollover: true, reason: 'codex-hard-size' };
+    if (idleMs < threshold) return { ...details, rollover: false, reason: 'not-idle' };
+    if (stat.size >= CODEX_IDLE_SIZE_BYTES) return { ...details, rollover: true, reason: 'codex-idle-size' };
+    return { ...details, rollover: false, reason: 'transcript-small' };
+  }
   if (opts.contextLimitTokens && opts.contextLimitTokens > 0) {
     const contextTokens = lastContextTokens(transcriptPath);
     if (contextTokens !== undefined && contextTokens >= opts.contextLimitTokens) {
       return { rollover: true, reason: 'context-size', idleMs, contextTokens, transcriptPath };
     }
   }
-  const threshold = opts.idleMs ?? rolloverIdleMs(env);
   if (idleMs < threshold) return { rollover: false, reason: 'not-idle', idleMs, transcriptPath };
 
   const compacted = transcriptHasCompaction(transcriptPath);
@@ -215,6 +228,7 @@ export interface RenderHandoffOpts {
   /** 换会话的原因；context-size 时首句改为说明上下文到了阈值 */
   reason?: string;
   contextTokens?: number;
+  transcriptBytes?: number;
   maxTurns?: number;
   maxTurnChars?: number;
   maxLastReplyChars?: number;
@@ -272,11 +286,15 @@ export function renderHandoffReminder(opts: RenderHandoffOpts): string | undefin
   const recent = turns.slice(-maxTurns);
   const lastAssistant = [...turns].reverse().find((t) => t.role === 'assistant');
 
+  let reason = `已空闲 ${formatIdle(opts.idleMs)} 且经历过上下文压缩`;
+  if (opts.reason === 'context-size') {
+    reason = `上下文已达约 ${Math.round((opts.contextTokens ?? 0) / 1000)}k token（指挥模式按阈值自动换会话，以节省消耗）`;
+  } else if (opts.reason === 'codex-idle-size' || opts.reason === 'codex-hard-size') {
+    reason = `记录已达到自动换新阈值（约 ${Math.round((opts.transcriptBytes ?? 0) / 1_000_000)} MB）`;
+  }
   const lines: string[] = [];
   lines.push(
-    opts.reason === 'context-size'
-      ? `本群的上一个会话上下文已达约 ${Math.round((opts.contextTokens ?? 0) / 1000)}k token（指挥模式按阈值自动换会话，以节省消耗），本条消息起已切换到一个全新会话（旧会话历史不再在你的上下文里）。`
-      : `本群的上一个会话已空闲 ${formatIdle(opts.idleMs)} 且经历过上下文压缩，本条消息起已切换到一个全新会话（旧会话历史不再在你的上下文里）。`,
+    `本群的上一个会话${reason}，本条消息起已切换到一个全新会话（旧会话历史不再在你的上下文里）。`,
     `项目目录里的文件、outputs 产物、项目记忆（CLAUDE.md 与 memory 目录）都还在，请优先以它们为准。下面是旧会话最近几轮的交接摘要（可能截断）：`,
     '"""',
   );

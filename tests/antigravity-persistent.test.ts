@@ -6,6 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { PersistentAntigravityExecutor } from '../src/engines/antigravity/persistent-executor.js';
+import { SkillUsageTracker } from '../src/api/skill-usage.js';
 import { MessageBridge } from '../src/bridge/message-bridge.js';
 import { formAnswer, formQuestions } from '../src/engines/antigravity/questions.js';
 const logger = {
@@ -111,6 +112,32 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 describe('Antigravity ACP runtime', () => {
+  it('persists actual skill calls once per turn, including arguments arriving in tool updates', async () => {
+    const output = collect(runtime.startExecution(options()));
+    await vi.waitFor(() => expect(client.prompts.size).toBe(1));
+    const sessionId = [...client.prompts.keys()][0];
+    client.update(sessionId, { sessionUpdate: 'agent_message_chunk', content: {
+      type: 'text', text: '.claude/skills/mentioned/SKILL.md',
+    } });
+    client.update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'read', name: 'Read' });
+    client.update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'read', rawInput: {
+      path: '.claude/skills/review/SKILL.md',
+    } });
+    client.update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'run', rawInput: {
+      command: 'python .claude/skills/review/scripts/check.py',
+    } });
+    client.done(sessionId);
+    await output;
+
+    const tracker = new SkillUsageTracker(path.join(root, 'claude-cache.json'), path.join(root, 'claude'), 60_000, {
+      codexRoot: path.join(root, 'codex'), antigravityRoot: path.join(root, 'antigravity-skill-usage'),
+    });
+    const bots = [{ name: 'other', workdir: root }, { name: 'test', workdir: root }];
+    await tracker.refresh();
+    expect(tracker.usesSince(bots, 0)).toEqual([{ bot: 'test', skill: 'review', ts: expect.any(Number) }]);
+    expect(tracker.snapshot(bots).usage).toMatchObject({ test: { review: { total: 1, sessions: 1 } } });
+  });
+
   it('sends Feishu images with the MIME type of their bytes even when saved as .png', async () => {
     const images = [
       { header: 'ffd8ffe0', mimeType: 'image/jpeg' },
