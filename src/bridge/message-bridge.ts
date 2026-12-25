@@ -165,6 +165,8 @@ export interface ApiTaskOptions {
   groupMembers?: string[];
   /** Group ID — used for inter-bot communication chatId pattern. */
   groupId?: string;
+  /** Readable task text for the activity log (admin live feed) in place of the raw prompt, e.g. a team member's task subject. */
+  activityPrompt?: string;
 }
 
 export interface ApiTaskResult {
@@ -2479,16 +2481,18 @@ export class MessageBridge {
     chatId: string;
     userId: string;
     prompt: string;
+    /** Text for the activity log when it should differ from the prompt. */
+    activityPrompt?: string;
     displayPrompt: string;
     cardMessageId?: string;
     err: unknown;
   }): Promise<string> {
-    const { chatId, userId, prompt, displayPrompt, cardMessageId, err } = opts;
+    const { chatId, userId, prompt, activityPrompt, displayPrompt, cardMessageId, err } = opts;
     const errorMessage = `启动任务失败：${(err as Error)?.message || String(err)}`;
     this.logger.error({ err, chatId, userId }, 'Failed to start turn');
     this.audit.log({ event: 'task_error', botName: this.config.name, chatId, userId, prompt, error: errorMessage });
     this.emitActivity({
-      type: 'task_failed', botName: this.config.name, chatId, userId, prompt: prompt?.slice(0, 200),
+      type: 'task_failed', botName: this.config.name, chatId, userId, prompt: (activityPrompt ?? prompt)?.slice(0, 200),
       errorMessage, timestamp: Date.now(),
     });
     this.costTracker.record({ botName: this.config.name, userId, success: false, durationMs: 0 });
@@ -3240,6 +3244,7 @@ export class MessageBridge {
 
   private async executeApiTaskInner(options: ApiTaskOptions): Promise<ApiTaskResult> {
     const { prompt, chatId, userId = 'api', sendCards = false } = options;
+    const activityPrompt = (options.activityPrompt ?? prompt)?.slice(0, 200);
 
     const { session, engineName } = this.prepareSessionForApiExecution(chatId, options.engine);
     const cwd = session.workingDirectory;
@@ -3332,7 +3337,7 @@ export class MessageBridge {
         freshSession: rolledOver,
       });
     } catch (err) {
-      const error = await this.failTurnStart({ chatId, userId, prompt, displayPrompt, cardMessageId: messageId, err });
+      const error = await this.failTurnStart({ chatId, userId, prompt, activityPrompt, displayPrompt, cardMessageId: messageId, err });
       options.onUpdate?.({ ...initialState, status: 'error', errorMessage: error }, effectiveMessageId, true);
       try { this.outputsManager.cleanup(outputsDir); } catch { /* ignore */ }
       return { success: false, responseText: '', error };
@@ -3355,7 +3360,7 @@ export class MessageBridge {
     metrics.setGauge('luckagent_active_tasks', this.runningTasks.size);
 
     this.audit.log({ event: 'api_task_start', botName: this.config.name, chatId, userId, prompt });
-    this.emitActivity({ type: 'task_started', botName: this.config.name, chatId, userId, prompt: prompt?.slice(0, 200), timestamp: startTime });
+    this.emitActivity({ type: 'task_started', botName: this.config.name, chatId, userId, prompt: activityPrompt, timestamp: startTime });
 
     let timedOut = false;
     let idledOut = false;
@@ -3524,7 +3529,7 @@ export class MessageBridge {
       });
       this.emitActivity({
         type: lastState.status === 'complete' ? 'task_completed' : 'task_failed',
-        botName: this.config.name, chatId, userId, prompt: prompt?.slice(0, 200),
+        botName: this.config.name, chatId, userId, prompt: activityPrompt,
         responsePreview: lastState.responseText?.slice(0, 200),
         costUsd: lastState.costUsd, durationMs, errorMessage: lastState.errorMessage,
         timestamp: Date.now(),
@@ -3601,7 +3606,7 @@ export class MessageBridge {
           const retryDurationMs = Date.now() - startTime;
           this.emitActivity({
             type: lastState.status === 'complete' ? 'task_completed' : 'task_failed',
-            botName: this.config.name, chatId, userId, prompt: prompt?.slice(0, 200),
+            botName: this.config.name, chatId, userId, prompt: activityPrompt,
             responsePreview: lastState.responseText?.slice(0, 200),
             costUsd: lastState.costUsd, durationMs: retryDurationMs, errorMessage: lastState.errorMessage,
             timestamp: Date.now(),
@@ -3643,7 +3648,7 @@ export class MessageBridge {
       options.onUpdate?.(catchErrorState, effectiveMessageId, true);
 
       this.emitActivity({
-        type: 'task_failed', botName: this.config.name, chatId, userId, prompt: prompt?.slice(0, 200),
+        type: 'task_failed', botName: this.config.name, chatId, userId, prompt: activityPrompt,
         errorMessage: err.message || 'Unknown error', durationMs: Date.now() - startTime, timestamp: Date.now(),
       });
 

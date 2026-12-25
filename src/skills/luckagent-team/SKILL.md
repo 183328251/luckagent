@@ -55,9 +55,20 @@ missing team is created on save with `worker` + `checker` on DeepSeek. One
 team per lead bot. Restart the bridge to apply. Recommended lead connection:
 local Claude login (`modelConnection: "local"`).
 
-Lead-mode rules in short: don't redo members' work; dispatch everything at
-once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
-not to read worker's results) and reconcile every column; run
+Lead-mode rules in short: decide who does it first — the lead keeps the
+thinking (creative work, plan skeletons and key judgements, PPT logic and
+layout, client-facing wording, data conclusions and definitions) and
+dispatches the mechanical work (doc tidying, file ops, research, sheet
+filling, batch images); if a task needs earlier chat context or goes to a
+client, do it yourself or write that context into the dispatch (members can't
+see the chat: definitions, the owner's rules, what internal info must stay out);
+an explicit "do it yourself" / "hand it to the team" from the owner wins.
+Don't redo members' work; dispatch everything at once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
+not to read worker's results) and reconcile every column; for batch outputs
+(many items each checkable: batch image crops, batch sheet rows, lists) have
+`checker` review every item after worker delivers and report only the failing
+ones; for docs/sheets/images check the request point by point, row counts and
+key columns, and view batch images as one contact sheet; run
 `luckagent teams wait` in the FOREGROUND in the same command as the dispatch
 (never `run_in_background`, never reply "waiting…" first — a reply produced
 after a background task returns does not reach the chat); merge all
@@ -65,8 +76,9 @@ verification into one command (evidence → acceptance commands → `git diff` �
 ≤5 spot checks); test tasks need reverse-verification output; send problems
 back (≤2 rework rounds); reply to the user in ≤15 lines.
 
-Runtime notes: members run on the execution host bot (`luckagent`, else the
-first registered bot) with its DeepSeek connection and working directory, so
+Runtime notes: members run on the bot that leads the team (bots.json
+`leadTeam`), in its working directory with its project skills; a team with no
+running lead bot is paused (tasks wait) rather than run on another bot. Still
 put target paths in the task. While the lead waits, its card refreshes every
 8s with each member's latest step (`LUCKAGENT_LEAD_PROGRESS_REFRESH_MS`).
 Member sessions (`team:*`) roll over at 60k context

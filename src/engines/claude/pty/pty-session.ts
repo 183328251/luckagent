@@ -17,6 +17,8 @@ const { Terminal } = xterm;
 type XtermTerminal = InstanceType<typeof Terminal>;
 import type { Logger } from '../../../utils/logger.js';
 import { claudeProjectsDir } from '../session-lister.js';
+import { MenuBlockedError, screenForLog } from './prompt-delivery.js';
+import { RESUME_FULL, readTuiState, resumeMenuFocus, type TuiState } from './screen-state.js';
 import type {
   PtyClaudeSession as IPtyClaudeSession,
   PtyClaudeSessionOptions,
@@ -292,7 +294,7 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
     );
   }
 
-  async typePrompt(text: string): Promise<void> {
+  async typePrompt(text: string, shouldType?: () => boolean): Promise<void> {
     await this.ready(); // boot: wait for the TUI to first come up
     // Per-call readiness: ready() is memoized after boot, so on its own it would
     // let us type the INSTANT a turn is requested — even while claude is still
@@ -305,6 +307,10 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
     await this.waitForIdleInput();
     if (!this.term || this.disposed) {
       throw new Error('pty-session: cannot type — session disposed');
+    }
+    if (shouldType && !shouldType()) {
+      this.log.info('pty-session: turn was stopped before typing — prompt dropped');
+      return;
     }
 
     text = sanitizePtyPrompt(text);
@@ -328,34 +334,36 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
     await sleep(1500);
     if (!this.term || this.disposed) return; // submitted; claude may have exited already
     // Double-Enter safeguard: the TUI sometimes needs a second Enter to submit.
+    // Not into a menu: a fast turn may already be asking the user something, and
+    // Enter would pick the first option for them.
+    if (readTuiState(this.screen()).menuUp) return;
     this.term.write('\r');
   }
 
   /**
    * Wait until the TUI is at an IDLE input box, ready to accept a new prompt.
    *
-   * The snapshot is an append-log of PTY output (not a screen buffer), so we
-   * read only the most-recent slice — the latest redraw — and key off what
-   * claude actively rewrites there:
-   *   - "esc to interrupt" in the live footer ⟶ the model is generating.
-   *   - a menu footer ("enter to select", "ctrl-g to edit", "shift+tab to
-   *     approve") or a `❯` pointing at a numbered option ⟶ a blocking menu is up
-   *     (driven separately; never type a prompt into it).
-   *   - otherwise, with the `❯` input box present ⟶ idle and ready.
+   * Judged on the current screen grid (see screen-state.ts): the input box is
+   * shown, the model is not generating, and no blocking menu is up (menus are
+   * driven separately; never type a prompt into one).
    * We require the idle state to hold across a couple polls so a single
    * mid-redraw frame doesn't trip us, and cap the wait so a missed heuristic
-   * degrades to today's behaviour (type anyway) rather than wedging the turn.
+   * degrades to typing anyway rather than wedging the turn. The exception is a
+   * menu that stays up: typing would pick one of its options, so we throw.
    */
   private async waitForIdleInput(): Promise<void> {
     const TIMEOUT = 15_000;
     const POLL = 200;
     const STABLE_MS = 700;
-    const start = Date.now();
+    let deadline = Date.now() + TIMEOUT;
     let idleSince = 0;
     let bypassAnswered = false;
-    while (Date.now() - start < TIMEOUT) {
-      const tail = this.snapshot().slice(-700);
-      const sq = tail.toLowerCase().replace(/\s+/g, '');
+    let resumeAnswered = false;
+    let seen: TuiState = { hasInputBox: false, running: false, menuUp: false };
+    while (Date.now() < deadline) {
+      const screen = this.screen();
+      const sq = screen.toLowerCase().replace(/\s+/g, '');
+      seen = readTuiState(screen);
       // One-time acceptance screens can still appear if the pre-seeded
       // ~/.claude.json flag got clobbered (e.g. a concurrently-open
       // interactive claude rewriting its config — seen in the field).
@@ -363,7 +371,7 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
       // Since claude 2.1.29x the menu is index-less with focus on "No, exit",
       // so a blind digit + Enter EXITS claude: only press Enter once the screen
       // confirms the pointer sits on "Yes, I accept".
-      if (!bypassAnswered && sq.includes('bypasspermissionsmode') && sq.includes('yes,iaccept')) {
+      if (!bypassAnswered && !seen.hasInputBox && sq.includes('bypasspermissionsmode') && sq.includes('yes,iaccept')) {
         bypassAnswered = true;
         idleSince = 0;
         this.log.warn('pty-session: bypass-permissions dialog detected despite seeding — selecting "Yes, I accept"');
@@ -388,14 +396,17 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
         // 'gone': the key itself resolved the menu (legacy digit-select).
         continue;
       }
-      const running = sq.includes('esctointerrupt');
-      const menuUp =
-        sq.includes('entertoselect') ||
-        sq.includes('ctrl-gtoedit') ||
-        sq.includes('shift+tabtoapprove') ||
-        /❯\d\./.test(sq); // pointer on a numbered menu option
-      const hasInputBox = tail.includes('❯');
-      if (hasInputBox && !running && !menuUp) {
+      // Resuming an old, large session: keep the whole conversation.
+      if (!resumeAnswered && resumeMenuFocus(screen)) {
+        resumeAnswered = true;
+        idleSince = 0;
+        const answered = await this.answerResumeMenu();
+        this.log.info({ sessionId: this.sessionId, answered }, 'pty-session: resume menu — choosing "Resume full session as-is"');
+        // Loading the full session takes a moment: start the wait afresh.
+        if (answered) deadline = Date.now() + TIMEOUT;
+        continue;
+      }
+      if (seen.hasInputBox && !seen.running && !seen.menuUp) {
         if (!idleSince) idleSince = Date.now();
         if (Date.now() - idleSince >= STABLE_MS) return;
       } else {
@@ -403,7 +414,43 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
       }
       await sleep(POLL);
     }
-    this.log.warn('pty-session: idle-input wait timed out — typing anyway');
+    // Log what claude was showing: this is the only evidence of WHY the input
+    // box was not idle, and the typed prompt may be about to vanish into it.
+    const details = { sessionId: this.sessionId, resumed: this.resumed, ...seen, screen: screenForLog(this.screen()) };
+    if (seen.menuUp) {
+      this.log.error(details, 'pty-session: a menu is blocking the input box — prompt not typed');
+      throw new MenuBlockedError('pty-session: a menu is blocking the input box');
+    }
+    this.log.warn(details, 'pty-session: idle-input wait timed out — typing anyway');
+  }
+
+  /**
+   * Pick "Resume full session as-is". Enter is pressed only once the screen
+   * shows the pointer on that option, and digits are never used: "Don't ask
+   * again" sits right next to it and changes the user's global claude config.
+   * Returns false when the pointer could not be put there (nothing confirmed).
+   */
+  private async answerResumeMenu(): Promise<boolean> {
+    let focused = resumeMenuFocus(this.screen());
+    // One ↓ is enough today; two reach it from any of the three options.
+    for (let presses = 0; focused !== null && presses <= 2; presses++) {
+      if (!this.term || this.disposed) return false;
+      if (focused.startsWith(RESUME_FULL)) {
+        this.term.write('\r');
+        await sleep(600);
+        return true;
+      }
+      this.term.write('\x1b[B');
+      // See the pointer move before the next key: with a ↓ still on its way, the
+      // screen lags behind and Enter would land one option further down.
+      const before: string = focused;
+      for (let i = 0; i < 20 && (focused === before || focused === null); i++) {
+        await sleep(150);
+        focused = resumeMenuFocus(this.screen()); // null: gone, or mid-redraw
+      }
+      if (focused === before) return false;
+    }
+    return false;
   }
 
   /**

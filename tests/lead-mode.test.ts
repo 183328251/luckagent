@@ -78,6 +78,38 @@ describe('buildLeadModePrompt', () => {
     expect(noChecker).toContain('不要看其他成员的结果');
   });
 
+  it('has checker review batch outputs item by item and gives non-code acceptance steps', () => {
+    const p = buildLeadModePrompt('ds-v2', roster);
+    expect(p).toContain('**批量产出类**');
+    expect(p).toContain('必须派 checker 逐条核对');
+    expect(p).toContain('有问题的条目：编号 + 问题');
+    expect(p).toContain('非代码产出');
+    expect(p).toContain('总览图（contact sheet）');
+    expect(buildLeadModePrompt('ds-v2', [roster[0]])).toContain('最好再派一个成员逐条核对');
+  });
+
+  it('decides who does the work and writes hidden context into dispatches', () => {
+    const p = buildLeadModePrompt('ds-v2', roster);
+    expect(p).toContain('**先判断谁来做**');
+    expect(p).toContain('是不是直接给客户的成品');
+    expect(p).toContain('你自己做：创意内容');
+    expect(p).toContain('派给成员：文档整理和搬运');
+    expect(p).toContain('混合（方案、PPT、数据分析、图片）');
+    expect(p).toContain('「你亲自写 / 你自己做」或「交给团队」');
+    expect(p).toContain('成员看不到群聊');
+    expect(p).toContain('口径（统计谁的、按什么算）');
+    expect(p).toContain('有没有混进内部信息');
+  });
+
+  it('closes the gaps seen on the first Samsclubbot runs', () => {
+    const p = buildLeadModePrompt('ds-v2', roster);
+    expect(p).toContain('给客户的文案你先写定稿');
+    expect(p).toContain('在已有产出上追加的批量活');
+    expect(p).toContain('不能在派单里自行缩小');
+    expect(p).toContain('视频拆帧/截图/切镜头');
+    expect(p).toContain('产出超过 10 条就算');
+  });
+
   it('falls back to the first member when there is no "worker"', () => {
     const p = buildLeadModePrompt('t', [{ name: 'coder', engine: 'deepseek' }]);
     expect(p).toContain('luckagent teams dispatch t coder "<标题>"');

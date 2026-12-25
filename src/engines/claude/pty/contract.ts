@@ -108,6 +108,10 @@ export interface PtyQueryOptions {
   /** PTY geometry. Defaults: 120x40. */
   cols?: number;
   rows?: number;
+  /** How long a typed prompt may stay unseen in the transcript before the turn fails (default 30s). */
+  promptDeliveryTimeoutMs?: number;
+  /** How long a slash command must leave the TUI quiet before its turn is closed (default 6s). */
+  slashQuietMs?: number;
   /**
    * Resolve an interactive tool that the TUI renders as a blocking menu.
    *
@@ -207,8 +211,12 @@ export interface PtyClaudeSession {
   readonly resumed?: boolean;
   /** Resolves once the TUI input box is ready to accept typing. */
   ready(): Promise<void>;
-  /** Type a prompt string into the TUI and submit it. */
-  typePrompt(text: string): Promise<void>;
+  /**
+   * Type a prompt string into the TUI and submit it. Waiting for an idle input
+   * box can take seconds; `shouldType` is called once that wait is over, right
+   * before the first keystroke — return false to drop the prompt.
+   */
+  typePrompt(text: string, shouldType?: () => boolean): Promise<void>;
   /**
    * Write raw bytes to the PTY (no prompt-submit framing). Used by the
    * interactive-tool keystroke layer to drive native TUI menus.
@@ -320,12 +328,20 @@ export type SynthesizeResult = (args: SynthesizeResultArgs) => SDKMessage;
 
 // ── Hook bridge (W2/W4) ──────────────────────────────────────────────────────
 
+/** Why a turn ended without finishing, from the StopFailure hook payload. */
+export interface TurnFailure {
+  /** What claude told the user, e.g. "API Error: Connection dropped (ECONNRESET). …". */
+  message?: string;
+  /** Error class, e.g. "server_error", "rate_limit", "authentication_failed". */
+  error?: string;
+}
+
 /**
  * In SDK mode hooks are JS callbacks invoked in-process. In PTY mode the
  * spawned `claude` runs hooks as shell `command`s defined in --settings json.
  * The hook bridge is the file/fifo channel that turns those shell invocations
  * back into in-process signals:
- *   - Stop hook → fires `onTurnComplete` (drives result synthesis)
+ *   - Stop / StopFailure hook → fires `onTurnComplete` (drives result synthesis)
  *   - TaskCreated/TaskCompleted/TeammateIdle → fire `onTeamEvent`
  *   - PreToolUse(AskUserQuestion) → harder; phase 2 (questions). For phase 1 we
  *     can omit interactive question answering and document the gap.
@@ -336,8 +352,13 @@ export type SynthesizeResult = (args: SynthesizeResultArgs) => SDKMessage;
 export interface PtyHookBridge {
   /** Absolute path of the generated settings.json (with command hooks). */
   writeSettings(overrides?: { apiKeyHelper?: string; env?: Record<string, string> }): Promise<string>;
-  /** Register the per-turn completion callback (Stop hook sentinel). */
-  onTurnComplete(cb: () => void): void;
+  /**
+   * Register the per-turn completion callback, called once per ended turn:
+   * without a failure on a normal end (Stop hook), with it when an API error
+   * ended the turn (StopFailure hook; claude then fires no Stop). `at` is when
+   * claude ran the hook (epoch ms); the callback itself comes a little later.
+   */
+  onTurnComplete(cb: (failure?: TurnFailure, at?: number) => void): void;
   /** Register team-event callback (TaskCreated/Completed/TeammateIdle). */
   onTeamEvent(cb: (event: { kind: string; payload: unknown }) => void): void;
   /** Tear down watchers/fifos. */

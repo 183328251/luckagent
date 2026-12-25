@@ -1,4 +1,4 @@
-import { nonessentialTrafficSettings } from '../auth-env.js';
+import { botSessionSettings } from '../auth-env.js';
 /**
  * PTY backend — ptyQuery(): drop-in replacement for the Agent SDK's query().
  *
@@ -13,9 +13,10 @@ import { nonessentialTrafficSettings } from '../auth-env.js';
  *   - JsonlScanner      — tails the session jsonl, yielding raw records.
  *   - messageAdapter    — raw record → SDKMessage (the shape stream-processor
  *     already understands).
- *   - PtyHookBridge     — settings.json command hooks; the Stop hook fires
- *     onTurnComplete, which we turn into a synthesized terminal `result`
- *     SDKMessage (interactive jsonl has no explicit result line).
+ *   - PtyHookBridge     — settings.json command hooks; the Stop hook (or
+ *     StopFailure, when an API error ended the turn) fires onTurnComplete,
+ *     which we turn into a synthesized terminal `result` SDKMessage
+ *     (interactive jsonl has no explicit result line).
  *
  * Concurrency model: one unified AsyncQueue<SDKMessage> (`out`) is the single
  * output channel the caller iterates. Three detached loops feed/drive it:
@@ -40,19 +41,33 @@ import type {
   PtyUserMessage,
   PtyHookBridge,
   RawJsonlRecord,
+  TurnFailure,
 } from './contract.js';
 import { createPtyClaudeSession } from './pty-session.js';
 import { createJsonlScanner } from './jsonl-scanner.js';
 import { adaptJsonlRecord, synthesizeResult } from './message-adapter.js';
 import { createHookBridge } from './hook-bridge.js';
-import { driveInteractiveTool, isExitPlanMenu, parseAskMenuFromScreen } from './interactive-driver.js';
+import {
+  MenuBlockedError,
+  PROMPT_DELIVERY_TIMEOUT_MS,
+  isInterruptRecord,
+  isTaskNotification,
+  movesTranscript,
+  recordTime,
+  promptArrivedIntact,
+  screenForLog,
+  screenShowsBusy,
+  submittedPromptText,
+} from './prompt-delivery.js';
+import { readTuiState } from './screen-state.js';
+import { driveInteractiveTool, isAskReviewScreen, isExitPlanMenu, menuScreen, parseAskMenuFromScreen } from './interactive-driver.js';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** How often the ExitPlanMode screen watcher polls the snapshot. */
 const EXITPLAN_WATCH_POLL_MS = 250;
-/** Tail of the snapshot we scan for the approval prompt. */
-const EXITPLAN_SNAPSHOT_TAIL = 4000;
+/** How long a stop waits for claude to write down the interrupted reply. */
+const INTERRUPT_RECORD_WAIT_MS = 1_500;
 /** Tail bytes of the jsonl we read to recover the latest ExitPlanMode tool_use. */
 const EXITPLAN_JSONL_TAIL = 1024 * 1024;
 
@@ -78,7 +93,9 @@ const EXITPLAN_JSONL_TAIL = 1024 * 1024;
  * Exported for unit tests.
  */
 export function readPlanFromScreen(tail: string, homeDir: string = os.homedir()): string {
-  const m = /\.claude\/plans\/([A-Za-z0-9._-]+\.md)/.exec(tail);
+  // Newer builds shorten the directory: `~/.claude…/<slug>.md`. The path is in
+  // the menu's last line, so the last match wins over paths in the plan body.
+  const m = [...tail.matchAll(/~?\/?\.cla[^\s/]*\/(?:plans\/)?([A-Za-z0-9._-]+\.md)/g)].at(-1);
   if (!m) return '';
   try {
     return readFileSync(path.join(homeDir, '.claude', 'plans', m[1]), 'utf8');
@@ -137,6 +154,12 @@ export function readLatestExitPlan(
  */
 const RESULT_DRAIN_MS = 450;
 
+/**
+ * How long a Stop waits for the record of a prompt we are just typing: Enter is
+ * pressed 0.8s after the text, the record is read up to ~0.3s later.
+ */
+const PROMPT_RECORD_WAIT_MS = 1500;
+
 /** Extract a typeable prompt string from an input user message, or null. */
 function extractPromptText(m: PtyUserMessage): string | null {
   const content = m.message?.content;
@@ -179,11 +202,37 @@ export const ptyQuery = (args: {
   // Mutable per-run state.
   let sessionId = options.resume ?? '';
   let lastUsage: UsageAccum = {};
+  // The model's latest text in this turn. Not part of lastUsage: that is taken
+  // when the hook fires, before the turn's last records have been read.
+  let replyText = '';
   let disposed = false;
-  // True between the moment we type a prompt and the moment that turn's
+  // True between the moment a prompt arrives and the moment that turn's
   // terminal `result` is emitted (Stop hook). The exit watchdog uses it to
   // decide whether an unexpected claude death orphaned an in-flight turn.
   let turnInFlight = false;
+  // Bumped per turn, so a watcher left over from one turn never acts on the next.
+  let turnSeq = 0;
+  // The turn interrupt() last stopped: its prompt must not be typed any more.
+  let stoppedTurn = 0;
+  // "[Request interrupted by user]" records seen so far, see interrupt().
+  let interruptRecords = 0;
+  // Prompts accepted from the caller, waiting to be typed.
+  const pending = new AsyncQueue<{ text: string; turn: number }>();
+  // Stop hooks carry no turn id, and claude also runs turns of its own (a
+  // finished background task wakes it up). While the current prompt is not typed
+  // yet, or sits in claude's own queue, a Stop can only belong to earlier work.
+  let promptTyped = false;
+  let promptQueued = false;
+  // Earliest moment the current prompt can have been running: when we typed it,
+  // then, once the transcript tells, when claude took it. claude takes a queued
+  // prompt ~10ms after the Stop of the work before it, and we may read the two
+  // in either order, so a Stop is judged by when it happened, not when we see it.
+  let promptStartedAt = 0;
+  // The typed prompt we have not yet seen in the transcript (null = none).
+  let undelivered: { text: string } | null = null;
+  // A /clear-style command moved claude to another transcript file: the
+  // delivery check would only see silence, so it is off for this process.
+  let transcriptMoved = false;
   let session: ReturnType<typeof createPtyClaudeSession> | null = null;
   let scanner: ReturnType<typeof createJsonlScanner> | null = null;
   // Map the SDK-style systemPrompt ({type:'preset', append}) → --append flag.
@@ -194,7 +243,7 @@ export const ptyQuery = (args: {
 
   // ── Boot: write settings, spawn session, start scanner ───────────────────
   const boot = (async () => {
-    const settingsPath = await hookBridge.writeSettings({ ...(options.env?.ANTHROPIC_BASE_URL ? { apiKeyHelper: '' } : {}), ...nonessentialTrafficSettings(options.env) });
+    const settingsPath = await hookBridge.writeSettings({ ...(options.env?.ANTHROPIC_BASE_URL ? { apiKeyHelper: '' } : {}), ...botSessionSettings(options.env) });
 
     session = createPtyClaudeSession({
       cwd: options.cwd,
@@ -224,8 +273,37 @@ export const ptyQuery = (args: {
     });
 
     // Stop-hook → synthesize a terminal `result` after a short drain delay.
-    hookBridge.onTurnComplete(() => {
+    hookBridge.onTurnComplete((failure, at = Date.now()) => {
       if (disposed) return;
+      if (failure) logger.warn({ sessionId, turnInFlight, ...failure }, 'ptyQuery: API error ended the turn');
+      // Typed, but not in the transcript yet: it may still turn out to be queued
+      // or started after this Stop. Normally known long before the turn ends.
+      if (turnInFlight && promptTyped && undelivered) void settleThenEnd(at, failure);
+      else endTurn(at, failure);
+    });
+
+    /** Wait until the transcript shows the prompt (or won't), then decide. */
+    async function settleThenEnd(at: number, failure?: TurnFailure): Promise<void> {
+      const turn = turnSeq;
+      const active = () => !disposed && turnInFlight && turnSeq === turn;
+      const deadline = Date.now() + PROMPT_RECORD_WAIT_MS;
+      while (active() && undelivered && Date.now() < deadline) await sleep(30);
+      if (active()) endTurn(at, failure); // else it was stopped meanwhile
+    }
+
+    function endTurn(at: number, failure?: TurnFailure): void {
+      if (turnInFlight && (!promptTyped || promptQueued || at < promptStartedAt)) {
+        logger.info(
+          { promptTyped, promptQueued, startedAfterMs: Math.round(promptStartedAt - at) },
+          'ptyQuery: Stop hook of earlier work — current turn goes on',
+        );
+        // In case we are wrong about the queue (its records are read with a
+        // delay) and this was our own Stop: don't wait for another one forever.
+        // (A prompt not seen yet has watchPromptDelivery looking after it.)
+        if (promptTyped && !undelivered) void watchForSilentEnd(turnSeq, failure);
+        return;
+      }
+      const turn = turnSeq;
       // Mark the turn complete IMMEDIATELY (not in the drain timeout below) so
       // the slash-command idle watchdog stands down and never double-emits.
       turnInFlight = false;
@@ -233,16 +311,11 @@ export const ptyQuery = (args: {
       // Reset for the next turn.
       lastUsage = {};
       setTimeout(() => {
-        if (disposed) return;
-        out.enqueue(
-          synthesizeResult({
-            sessionId,
-            model: usage.model,
-            usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens },
-          }),
-        );
+        // A new turn started during the drain: this result is not its result.
+        if (disposed || turnSeq !== turn) return;
+        out.enqueue(turnEndResult(usage, failure));
       }, RESULT_DRAIN_MS);
-    });
+    }
 
     // Scanner loop: adapt each raw record into the output channel.
     void runScanner();
@@ -255,6 +328,8 @@ export const ptyQuery = (args: {
     void runInteractiveMenuWatcher();
   })();
 
+  void runPromptIntake();
+
   boot.catch((err) => {
     logger.error({ err }, 'ptyQuery: boot failed');
     // Fail (not finish) the stream: the persistent executor must see a crash
@@ -263,6 +338,26 @@ export const ptyQuery = (args: {
     void dispose(err instanceof Error ? err : new Error(`claude boot failed: ${String(err)}`));
   });
 
+  /** The `result` for a turn that ran to its end, or that an API error ended. */
+  function turnEndResult(usage: UsageAccum, failure?: TurnFailure): SDKMessage {
+    const reply = replyText;
+    replyText = '';
+    const result = synthesizeResult({
+      sessionId,
+      isError: Boolean(failure),
+      // The error text is the last thing claude wrote and took the reply's place
+      // on the card: put the model's own words back, the error has its own line.
+      resultText: failure ? reply : undefined,
+      model: usage.model,
+      usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens },
+    });
+    if (failure) {
+      const reason = failure.message ?? failure.error ?? 'unknown error';
+      result.errors = [`Claude 接口报错，这次没有跑完：${reason}\n请稍后重新发送，或发「继续」接着做。`];
+    }
+    return result;
+  }
+
   // ── Scanner loop ─────────────────────────────────────────────────────────
   async function runScanner(): Promise<void> {
     if (!scanner) return;
@@ -270,6 +365,7 @@ export const ptyQuery = (args: {
       for await (const rec of scanner) {
         if (disposed) break;
         trackUsage(rec);
+        noteDelivery(rec);
         if (!sessionId) {
           const sid = (rec.sessionId ?? rec.session_id) as string | undefined;
           if (sid) sessionId = sid;
@@ -281,6 +377,7 @@ export const ptyQuery = (args: {
         } else {
           out.enqueue(adapted);
         }
+        if (isInterruptRecord(rec)) interruptRecords++;
       }
     } catch (err) {
       logger.warn({ err }, 'ptyQuery: scanner loop ended with error');
@@ -304,6 +401,12 @@ export const ptyQuery = (args: {
           { tool: tool.name, toolUseId: tool.toolUseId, disposed },
           'ptyQuery: interactive answer arrived after session ended — dropping',
         );
+        return;
+      }
+      // "Keep planning" is an Esc: once the menu is gone (the user pressed stop
+      // meanwhile) it would interrupt whatever runs now.
+      if (tool.name === 'ExitPlanMode' && response.kind === 'cancel' && !isExitPlanMenu(menuScreen(session))) {
+        logger.info({ toolUseId: tool.toolUseId }, 'ptyQuery: plan menu is gone — dropping the answer');
         return;
       }
       await driveInteractiveTool({ session, tool, response, logger });
@@ -342,9 +445,7 @@ export const ptyQuery = (args: {
    * Feishu card the moment it renders. BOTH tools are screen-detected because
    * ground-truth capture shows BOTH block before writing their tool_use line to
    * the jsonl — so a scanner-based detector only ever fires after the user gives
-   * up (/stop). ExitPlanMode is read from the append-log snapshot + on-screen
-   * plan file; AskUserQuestion is parsed from the clean `screen()` grid (its
-   * question/options aren't in the jsonl yet).
+   * up (/stop). Both are read from the `screen()` grid, see menuScreen().
    *
    * `armed` gates one hand-off per menu appearance: it flips false once we've
    * fired and re-arms when no menu is on screen for 2 consecutive polls (so a
@@ -359,24 +460,18 @@ export const ptyQuery = (args: {
       await sleep(EXITPLAN_WATCH_POLL_MS);
       if (disposed) break;
       if (!session || !options.onInteractiveTool) continue;
-      let tail: string;
-      try { tail = session.snapshot().slice(-EXITPLAN_SNAPSHOT_TAIL); } catch { continue; }
-
-      const planMenu = isExitPlanMenu(tail);
+      let screen: string;
+      try { screen = menuScreen(session); } catch { continue; }
 
       // AskUserQuestion is read from the CLEAN screen grid (its tool_use isn't in
       // the jsonl while the menu blocks). A multi-question call renders ONE tab
       // at a time and ends on a "Review your answers / Submit answers" screen, so
       // we surface each sub-question as its own card (keyed by a content
       // signature) and press Enter on the review screen to submit.
-      let screen = '';
-      if (!planMenu) { try { screen = session.screen(); } catch { screen = ''; } }
-      const sqScreen = screen.toLowerCase().replace(/\s+/g, '');
-      const reviewScreen =
-        sqScreen.includes('readytosubmityouranswers') || sqScreen.includes('reviewyouranswers');
-      const ask = (!planMenu && !reviewScreen)
-        ? (parseAskMenuFromScreen(screen) as { questions: Array<Record<string, unknown>> } | null)
-        : null;
+      const reviewScreen = isAskReviewScreen(screen);
+      const ask = parseAskMenuFromScreen(screen) as { questions: Array<Record<string, unknown>> } | null;
+      // Checked last: the chat above a question may mention the plan file.
+      const planMenu = !reviewScreen && !ask && isExitPlanMenu(screen);
 
       // AUQ review screen: all sub-questions answered → submit (default is
       // "1. Submit answers"). Press once per review appearance.
@@ -392,8 +487,10 @@ export const ptyQuery = (args: {
       reviewSubmitted = false;
 
       if (!planMenu && !ask) {
-        // No interactive menu on screen. Re-arm after 2 clean polls.
-        if (++absent >= 2) { armed = true; lastAskSig = null; }
+        // No interactive menu on screen. Re-arm after 2 clean polls. A menu in
+        // an in-between state (an answer being typed into it) is still the same.
+        if (readTuiState(screen).menuUp) absent = 0;
+        else if (++absent >= 2) { armed = true; lastAskSig = null; }
         continue;
       }
       absent = 0;
@@ -404,7 +501,7 @@ export const ptyQuery = (args: {
         // The ExitPlanMode tool_use line isn't flushed to the jsonl while the
         // menu blocks, so do NOT gate on it. Read the plan body from the on-
         // screen plan file (written before the menu); fall back to the jsonl.
-        const fromFile = readPlanFromScreen(tail);
+        const fromFile = readPlanFromScreen(screen);
         const fromJsonl = fromFile ? null : readLatestExitPlan(session.jsonlPath);
         const plan = fromFile || fromJsonl?.plan || '';
         const toolUseId = fromJsonl?.toolUseId || `exitplan-screen-${randomUUID()}`;
@@ -438,6 +535,13 @@ export const ptyQuery = (args: {
   function trackUsage(rec: RawJsonlRecord): void {
     if (rec.type !== 'assistant') return;
     const msg = rec.message as Record<string, unknown> | undefined;
+    // Text claude wrote itself (API errors): no model call, its zeros are not usage.
+    if (msg?.model === '<synthetic>') return;
+    if (Array.isArray(msg?.content)) {
+      for (const b of msg.content as Array<{ type?: string; text?: string }>) {
+        if (b?.type === 'text' && b.text?.trim()) replyText = b.text;
+      }
+    }
     const usage = msg?.usage as Record<string, unknown> | undefined;
     if (!usage) return;
     const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
@@ -452,8 +556,13 @@ export const ptyQuery = (args: {
     if (typeof model === 'string' && model) lastUsage.model = model;
   }
 
-  // ── Prompt loop ──────────────────────────────────────────────────────────
-  async function runPromptLoop(): Promise<void> {
+  // ── Prompt intake ────────────────────────────────────────────────────────
+  /**
+   * A turn starts the moment its prompt ARRIVES, not when we get to type it:
+   * the typing loop may still be busy (claude booting, the previous prompt's
+   * double-Enter wait), and a stop pressed meanwhile must hit this turn.
+   */
+  async function runPromptIntake(): Promise<void> {
     try {
       for await (const userMsg of prompt) {
         if (disposed) break;
@@ -464,12 +573,56 @@ export const ptyQuery = (args: {
           );
           continue;
         }
-        if (!session) await boot; // ensure session exists
+        turnInFlight = true;
+        promptTyped = false;
+        promptQueued = false;
+        replyText = '';
+        pending.enqueue({ text, turn: ++turnSeq });
+      }
+      pending.finish();
+    } catch (err) {
+      pending.fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  // ── Prompt loop ──────────────────────────────────────────────────────────
+  async function runPromptLoop(): Promise<void> {
+    try {
+      for await (const { text, turn } of pending) {
         if (!session || disposed) break;
-        turnInFlight = true; // a new turn starts the moment we submit the prompt
+        const isStopped = () => stoppedTurn === turn;
+        if (isStopped()) continue; // interrupt() closed the turn
+        const isSlash = text.trim().startsWith('/');
+        if (movesTranscript(text)) transcriptMoved = true;
+        // Arm BEFORE typing: the record lands while typePrompt is still in its
+        // double-Enter wait.
+        const delivery = isSlash || transcriptMoved ? null : { text };
+        undelivered = delivery;
         try {
-          await session.typePrompt(text);
+          await session.typePrompt(text, () => {
+            promptTyped = !isStopped();
+            promptStartedAt = Date.now();
+            return promptTyped;
+          });
         } catch (err) {
+          if (err instanceof MenuBlockedError) {
+            // Stopped meanwhile: interrupt() closed the turn and the menu.
+            if (disposed || isStopped() || !turnInFlight || turnSeq !== turn) continue;
+            turnInFlight = false;
+            undelivered = null;
+            out.enqueue({
+              ...synthesizeResult({
+                sessionId: errorSessionId(),
+                isError: true,
+                model: lastUsage.model,
+                usage: { inputTokens: lastUsage.inputTokens, outputTokens: lastUsage.outputTokens },
+              }),
+              errors: ['Claude 停在一个需要选择的界面上，这条消息没有送进去。已尝试关闭该界面，请重新发送一次。'],
+            });
+            // A resend cannot overtake this: this loop types it, after we return.
+            await session.interrupt();
+            continue;
+          }
           // typePrompt failed (blocked boot dialog, claude died mid-type …).
           // Close the turn with the cause instead of leaving it to the stream
           // ending silently.
@@ -487,6 +640,7 @@ export const ptyQuery = (args: {
           }
           throw err;
         }
+        if (isStopped()) continue;
         // Client-side slash commands (/effort, /model, /status, …) change a
         // setting WITHOUT a model turn → no assistant record, no Stop hook, so
         // no `result` would ever be synthesized and the caller's turn hangs.
@@ -494,7 +648,8 @@ export const ptyQuery = (args: {
         // synthesize a `result` ourselves. Custom-skill slash commands that DO
         // invoke the model show the "esc to interrupt" affordance → the watchdog
         // stands down and the normal Stop-hook path completes the turn.
-        if (text.trim().startsWith('/')) void watchSlashCommandCompletion();
+        if (isSlash) void watchForSilentEnd(turn);
+        else if (delivery) void watchPromptDelivery(delivery);
       }
     } catch (err) {
       logger.warn({ err }, 'ptyQuery: prompt loop ended with error');
@@ -507,44 +662,113 @@ export const ptyQuery = (args: {
     await dispose();
   }
 
-  // ── Slash-command idle watchdog ────────────────────────────────────────────
-  /** Grace period for a model turn to START (show "esc to interrupt"). */
-  const SLASH_GRACE_MS = 6_000;
-  /** Absolute cap before we stop watching (let the Stop/exit watchdogs handle). */
-  const SLASH_MAX_MS = 30_000;
-  /** "Model is actively running" signal in the (squished) TUI footer. */
-  const RUNNING_MARKER = 'esctointerrupt';
+  // ── Prompt delivery watchdog ───────────────────────────────────────────────
+  /** Clear the pending delivery once its prompt shows up in the transcript. */
+  function noteDelivery(rec: RawJsonlRecord): void {
+    if (rec.type === 'queue-operation') {
+      // Typed while claude was busy: 'enqueue' now, 'remove' / 'dequeue' once it
+      // is handed to the model (in the running turn, or in one of its own).
+      // Notifications of background tasks share the queue; a prompt goes first.
+      if (rec.operation === 'enqueue') {
+        promptQueued ||= submittedPromptText(rec) !== null;
+      } else if (promptQueued && !isTaskNotification(rec.content)) {
+        promptQueued = false;
+        promptStartedAt = recordTime(rec);
+      }
+    }
+    if (!undelivered) return;
+    const received = submittedPromptText(rec);
+    if (received === null) return;
+    const { text } = undelivered;
+    undelivered = null;
+    if (!promptQueued) promptStartedAt = recordTime(rec);
+    if (!promptArrivedIntact(text, received)) {
+      // The turn runs, but on a damaged prompt (typically its start was eaten).
+      logger.warn(
+        { sessionId, typedLen: text.length, receivedLen: received.length, receivedHead: received.slice(0, 80) },
+        'ptyQuery: prompt reached the session incomplete',
+      );
+    }
+  }
 
   /**
-   * After a slash-command prompt, decide whether it ran the model or was a
-   * client-side no-turn command. If the model never started (no "esc to
-   * interrupt") and the TUI returned to idle, synthesize a terminal `result`
-   * so the caller's turn completes instead of hanging.
+   * Close the turn with an error when the prompt never reached the session.
+   * Without this nothing ends the turn (no model run → no Stop hook) and the
+   * chat stays "running" until the 1h idle timeout.
    */
-  async function watchSlashCommandCompletion(): Promise<void> {
-    const start = Date.now();
+  async function watchPromptDelivery(delivery: { text: string }): Promise<void> {
+    const timeoutMs = options.promptDeliveryTimeoutMs ?? PROMPT_DELIVERY_TIMEOUT_MS;
+    const stillLost = () => !disposed && turnInFlight && undelivered === delivery;
+    let quietSince = Date.now();
+    while (stillLost()) {
+      await sleep(Math.min(250, timeoutMs));
+      if (!stillLost() || !session) return;
+      let screen = '';
+      try { screen = session.screen(); } catch { /* best-effort */ }
+      // Compacting / running: the prompt may be queued behind it — keep waiting.
+      if (screenShowsBusy(screen)) { quietSince = Date.now(); continue; }
+      if (Date.now() - quietSince < timeoutMs) continue;
+
+      turnInFlight = false;
+      undelivered = null;
+      logger.error(
+        { sessionId, len: delivery.text.length, timeoutMs, screen: screenForLog(screen) },
+        'ptyQuery: prompt never reached the session — failing the turn',
+      );
+      // Clear whatever is left in the input box / dialog BEFORE ending the turn,
+      // so a resend is not typed on top of it.
+      try { await session.interrupt(); } catch { /* best-effort */ }
+      if (disposed) return;
+      out.enqueue({
+        ...synthesizeResult({
+          sessionId: errorSessionId(),
+          isError: true,
+          model: lastUsage.model,
+          usage: { inputTokens: lastUsage.inputTokens, outputTokens: lastUsage.outputTokens },
+        }),
+        errors: ['这条消息没有送进 Claude，没有开始处理。请重新发送一次。'],
+      });
+      return;
+    }
+  }
+
+  // ── Silent-end watchdog ────────────────────────────────────────────────────
+  /**
+   * How long the TUI must sit without running before such a turn counts as
+   * finished. Covers both the gap before a model turn starts and the gap
+   * between the model stopping and its Stop hook firing.
+   */
+  const SLASH_QUIET_MS = options.slashQuietMs ?? 6_000;
+
+  /**
+   * Close a turn whose end no Stop hook tells us. Mostly slash commands:
+   *   - client-side commands (/effort, /cost …) run no model at all;
+   *   - /compact runs the model ("esc to interrupt" shows) but ends silently.
+   * Skill commands that run a normal turn do fire Stop, which ends the turn
+   * (turnInFlight = false) and stands this watcher down.
+   */
+  async function watchForSilentEnd(turn: number, failure?: TurnFailure): Promise<void> {
+    const active = () => !disposed && turnInFlight && turnSeq === turn;
     let sawRunning = false;
-    while (!disposed) {
-      if (!turnInFlight) return; // Stop hook already completed this turn
-      const tail = (session?.snapshot() ?? '').slice(-2000).toLowerCase().replace(/\s+/g, '');
-      if (tail.includes(RUNNING_MARKER)) sawRunning = true;
-      const elapsed = Date.now() - start;
-      if (sawRunning) return; // real model turn — let the Stop-hook path finish it
-      if (elapsed > SLASH_GRACE_MS) {
-        // No model turn ever started → client-side command. Complete the turn.
+    let quietSince = Date.now();
+    while (active()) {
+      // The live screen, not the output log: the log still holds the previous
+      // turn's "esc to interrupt", which made us stand down and hang the turn.
+      const state = readTuiState(session?.screen() ?? '');
+      // Once the model ran, a missing input box means it is asking something
+      // (menu) — that is still the same turn.
+      if (state.running || (sawRunning && !state.hasInputBox)) {
+        sawRunning ||= state.running;
+        quietSince = Date.now();
+      } else if (Date.now() - quietSince > SLASH_QUIET_MS) {
         turnInFlight = false;
-        logger.info('ptyQuery: slash command ran with no model turn — synthesizing result');
-        out.enqueue(
-          synthesizeResult({
-            sessionId,
-            model: lastUsage.model,
-            usage: { inputTokens: lastUsage.inputTokens, outputTokens: lastUsage.outputTokens },
-          }),
-        );
+        // /cost, /help … leave a panel open that would swallow the next prompt.
+        if (!state.hasInputBox) session?.sendKeys('\x1b');
+        logger.info({ sawRunning }, 'ptyQuery: turn ended without a Stop hook — synthesizing result');
+        out.enqueue(turnEndResult(lastUsage, failure));
         return;
       }
-      if (elapsed > SLASH_MAX_MS) return; // bail; Stop/exit watchdog is the backstop
-      await sleep(300);
+      await sleep(Math.min(300, SLASH_QUIET_MS));
     }
   }
 
@@ -613,7 +837,28 @@ export const ptyQuery = (args: {
         /* ignore */
       }
     }
+    // Let the intake accept a prompt enqueued just before this call, so it is the
+    // turn we stop rather than one that starts behind our back.
+    await new Promise<void>((r) => setImmediate(r));
+    const turn = turnInFlight ? turnSeq : null;
+    if (turn !== null) {
+      stoppedTurn = turn;
+      undelivered = null; // stopped, not lost: no delivery error for it
+    }
+    const recordsBefore = interruptRecords;
     if (session) await session.interrupt();
+    // claude writes the half-finished reply only after the interrupt, followed
+    // by "[Request interrupted by user]". Wait for that before ending the turn:
+    // once it is over, the late text would show up in the next reply or as a
+    // card of its own. Capped, because an interrupt that hit before the model
+    // started leaves no such record.
+    const deadline = Date.now() + INTERRUPT_RECORD_WAIT_MS;
+    while (
+      promptTyped && !transcriptMoved && interruptRecords === recordsBefore &&
+      turnInFlight && turnSeq === turn && !disposed && Date.now() < deadline
+    ) {
+      await sleep(30);
+    }
     // ESC + Ctrl-C cancels the in-flight model turn but, unlike a clean turn
     // end, fires NO Stop hook — and unlike a crash, the process stays alive, so
     // handleSessionExit never runs either. That means NO terminal `result` would
@@ -622,8 +867,9 @@ export const ptyQuery = (args: {
     // `result`; without one, activeTurn is never cleared and the NEXT user
     // message wedges with "turn <id> is in flight" (blank reply in Feishu).
     // Synthesize the terminal result here, guarded by turnInFlight so we never
-    // double-emit against the Stop-hook path (mirrors handleSessionExit).
-    if (turnInFlight && !disposed) {
+    // double-emit against the Stop-hook path (mirrors handleSessionExit), and by
+    // `turn` so a turn that began while we were interrupting is left alone.
+    if (turnInFlight && turnSeq === turn && !disposed) {
       turnInFlight = false;
       logger.info('ptyQuery: turn interrupted — synthesizing terminal result');
       out.enqueue(

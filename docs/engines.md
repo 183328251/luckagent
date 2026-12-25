@@ -19,11 +19,13 @@ Claude 与兼容 API 接入共用 Claude Code 运行时；Codex 订阅使用独�
 同一服务商可以创建多条连接，使用不同 Key、地址或模型。服务商决定内部适配方式，如需更换服务商请新增连接。
 
 - Key 保存后不回显。编辑时留空保留原值，填写新值替换；「清除已保存的 Key」显式删除。
+- 修改地址时如果换了域名，必须同时重新填写 Key，否则保存会报错——旧 Key 不会被带到新地址（否则「测试连接」会把它发给新服务器）。同域名下改路径不受影响。
 - 可以先保存没有 Key 的连接，稍后填写；使用缺少 Key 的连接会报错，不会偷偷使用其他连接或旧环境 Key。
 - 「测试连接」使用已保存的参数发送一条简短 Messages 请求，产生少量费用。
   成功只表示认证与基础模型调用通过，不代表已经验证图片、工具调用或流式会话。
 - 每条连接的「禁用非必要流量」默认关闭。开启后禁用自动更新、遥测、错误上报等，也可能影响依赖远程功能开关的 Claude 功能。
   仅传给引用此连接的 bot，开启使用 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，关闭使用空字符串（不能用 `0`）。
+- 不论选哪条连接，bot 启动的 Claude Code 都关掉 claude.ai 账号连接器（`ENABLE_CLAUDEAI_MCP_SERVERS=false`，即 artifacts、Claude Docs），并禁用飞书里用不上的工具：Workflow、SendFeedback、ReportFindings、ScheduleWakeup、ListAgents（AskUserQuestion 保留，桥接会转成飞书卡片）。本机 Claude 登录的 bot 原本会继承你账号的连接器，每轮多读约 2 万 token，还可能把客户资料发布到 claude.ai；你自己在终端或 claude.ai 使用不受影响。
 - 列表分别展示已保存绑定与当前运行使用的 bot；顶部汇总当前运行接入，不包含会话临时切换。仍被全局默认或 bot 引用的连接不能删除。
 
 ## 默认连接与机器人选择
@@ -99,7 +101,7 @@ Claude 与兼容 API 接入共用 Claude Code 运行时；Codex 订阅使用独�
 
 运行时要知道的几点：
 
-- 成员借执行宿主 bot 的进程跑（registry 里名为 `luckagent` 的 bot，没有则取第一个注册的 bot），用宿主的 DeepSeek 连接和工作目录；派单里写明要操作的目录。
+- 成员在带队 bot（`leadTeam` 指向该团队的 bot）的进程里跑，用它的工作目录、CLAUDE.md 和项目技能，DeepSeek 连接也按它的配置解析。找不到在线的带队 bot 的团队会暂停：任务和消息原样等着，管理台「待处理」提示，主管 bot 恢复后自动继续；不会借别的 bot 跑。
 - 指挥等成员时，卡片每 8 秒按团队状态刷新，显示成员最近一步；间隔用 `.env` 的 `LUCKAGENT_LEAD_PROGRESS_REFRESH_MS` 调。
 - 成员会话上一轮上下文达到 60k 换新会话，用 `LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS` 调，`0` 关闭；对所有团队生效。
 
