@@ -1,6 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
+import type { BotConfigBase } from '../../config.js';
+import { bridgeAgentToken } from '../../utils/bridge-agent-auth.js';
+import { codexMemoryOptions } from './project-memory.js';
 import type { Logger } from '../../utils/logger.js';
 import { buildCodexEnv, resolveCodexPath } from './executor.js';
 
@@ -25,6 +28,7 @@ export class CodexAppServerClient extends EventEmitter {
   constructor(
     private logger: Logger,
     private executable?: string,
+    private memoryConfig?: BotConfigBase,
   ) {
     super();
   }
@@ -54,12 +58,20 @@ export class CodexAppServerClient extends EventEmitter {
       'features.goals=true',
       '-c',
       'features.multi_agent=true',
+      ...(this.memoryConfig ? codexMemoryOptions(this.memoryConfig) : []),
       'app-server',
       '--listen',
       'stdio://',
     ];
+    const env = buildCodexEnv();
+    if (this.memoryConfig?.codexMemory?.isolated) {
+      const ownerSecret = env.LUCKAGENT_API_SECRET || env.API_SECRET;
+      if (!ownerSecret) throw new Error('Private project memory requires an authenticated bridge API');
+      env.API_SECRET = env.LUCKAGENT_API_SECRET = bridgeAgentToken(ownerSecret);
+      env.LUCKAGENT_URL ||= `http://localhost:${env.API_PORT || env.LUCKAGENT_API_PORT || '9100'}`;
+    }
     const child = spawn(resolveCodexPath(this.executable), args, {
-      env: buildCodexEnv(),
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     });

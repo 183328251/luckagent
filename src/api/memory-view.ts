@@ -318,9 +318,15 @@ export function searchMemories(
 /** Claude Code keys per-project data dirs by the sanitized workdir path
  *  (claudeProjectsDir — the exact rule). The two older guesses stay as
  *  fallbacks for dirs written by earlier Claude Code versions. Exported for tests. */
-export function memoryDirCandidates(workDir: string): string[] {
-  const root = path.join(os.homedir(), '.claude', 'projects');
-  const exact = path.join(claudeProjectsDir(workDir), 'memory');
+export function memoryDirCandidates(workDir: string, homeDir = os.homedir()): string[] {
+  const root = path.join(homeDir, '.claude', 'projects');
+  const exact = path.join(claudeProjectsDir(workDir, homeDir), 'memory');
   const legacy = [workDir.replaceAll('/', '-'), workDir.replace(/[/.]/g, '-')].map((c) => path.join(root, c, 'memory'));
   return [...new Set([exact, ...legacy])];
+}
+
+/** Prefer a directory with an index, including an older Claude path layout. */
+export function existingMemoryDir(workDir: string, homeDir = os.homedir()): string | undefined {
+  const dirs = memoryDirCandidates(workDir, homeDir);
+  return dirs.find(dir => fs.existsSync(path.join(dir, 'MEMORY.md'))) ?? dirs.find(dir => fs.existsSync(dir));
 }

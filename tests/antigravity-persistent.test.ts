@@ -6,6 +6,8 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { PersistentAntigravityExecutor } from '../src/engines/antigravity/persistent-executor.js';
+import { CODEX_MEMORY_SERVER, CODEX_MEMORY_RECALL_DIR, ProjectMemory } from '../src/engines/codex/project-memory.js';
+import { MemoryRecallTracker } from '../src/api/memory-recall.js';
 import { SkillUsageTracker } from '../src/api/skill-usage.js';
 import { MessageBridge } from '../src/bridge/message-bridge.js';
 import { formAnswer, formQuestions } from '../src/engines/antigravity/questions.js';
@@ -108,10 +110,60 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await runtime.shutdown();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(root, { recursive: true, force: true });
 });
 describe('Antigravity ACP runtime', () => {
+  it('resumes with bot-bound project memory and counts successful recalls once per turn', async () => {
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    const memory = new ProjectMemory(root);
+    const note = memory.save({
+      file: 'test.md', title: 'Memory test', description: 'Index entry', type: 'project', body: 'Private example',
+    });
+    const settings = { ...config(), antigravityMemory: true, codexMemory: { isolated: true, enabled: true } };
+    runtime = new PersistentAntigravityExecutor(settings, logger, client as any);
+    const output = collect(runtime.startExecution(options('resumed')));
+    await vi.waitFor(() => expect(client.prompts.size).toBe(1));
+    expect(client.calls.find(call => call.method === 'session/resume')?.params.mcpServers).toEqual([
+      expect.objectContaining({
+        name: CODEX_MEMORY_SERVER, command: process.execPath,
+        args: expect.arrayContaining(['mcp', root]),
+      }),
+    ]);
+    const prompt = client.calls.find(call => call.method === 'session/prompt')?.params.prompt[0].text;
+    expect(prompt).toContain('[Memory test](test.md)');
+    expect(prompt).not.toContain('Private example');
+    const read = (id: string, status: string, rawOutput: string) => {
+      client.update('resumed', {
+        sessionUpdate: 'tool_call', toolCallId: id, name: 'call_mcp_tool',
+        rawInput: { ServerName: CODEX_MEMORY_SERVER, ToolName: 'read_note', Arguments: { file: 'test.md' } },
+      });
+      client.update('resumed', { sessionUpdate: 'tool_call_update', toolCallId: id, status, rawOutput });
+    };
+    const result = JSON.stringify({ content: 'Private example', revision: note.revision });
+    read('1', 'completed', result);
+    read('2', 'completed', result);
+    read('3', 'failed', 'denied');
+    client.done('resumed');
+    expect(JSON.stringify(await output)).not.toContain('Private example');
+
+    const tracker = new MemoryRecallTracker(path.join(root, 'recalls.json'), path.join(root, '.claude', 'projects'), 0, {
+      codexRoot: path.join(root, 'codex'), brokerRoot: path.join(root, CODEX_MEMORY_RECALL_DIR),
+    });
+    await tracker.refresh();
+    const snapshot = tracker.snapshot([{ name: 'test', workdir: root }], [{ bot: 'test', memDir: memory.directory }]);
+    expect(snapshot.recall.test['test.md']).toMatchObject({ total: 1, sessions: 1 });
+
+    const other = collect(runtime.startExecution({ ...options(), cwd: path.join(root, 'other') }));
+    await vi.waitFor(() => expect(client.prompts.size).toBe(1));
+    expect(client.calls.find(call => call.method === 'session/new')?.params.mcpServers).toEqual([]);
+    expect(client.calls.filter(call => call.method === 'session/prompt').at(-1)?.params.prompt[0].text)
+      .not.toContain('[Memory test](test.md)');
+    client.done([...client.prompts.keys()][0]);
+    await other;
+  });
+
   it('persists actual skill calls once per turn, including arguments arriving in tool updates', async () => {
     const output = collect(runtime.startExecution(options()));
     await vi.waitFor(() => expect(client.prompts.size).toBe(1));

@@ -1,3 +1,4 @@
+import { CODEX_MEMORY_RECALL_DIR } from '../../engines/codex/project-memory.js';
 import { getAntigravityUsage } from '../../engines/antigravity/subscription-usage.js';
 import { getAntigravityCatalog } from '../../engines/antigravity/model-catalog.js';
 // Claude 额度查询暂时停用，恢复时与前端卡片一起启用。
@@ -24,7 +25,7 @@ import { ANTIGRAVITY_SKILL_USAGE_DIR } from '../../engines/antigravity/skill-usa
 import { MemoryRecallTracker } from '../memory-recall.js';
 import { buildAttention, unsetGroupSummaries } from '../attention.js';
 import { buildFeed, memoryActivity, recentMemories, skillActivity, taskBreakdown, topSkills } from '../dashboard.js';
-import { MEMORY_INDEX_LIMITS, memoryDirCandidates, parseMemoryFrontmatter, readBotMemory, searchMemories, stripFrontmatter } from '../memory-view.js';
+import { MEMORY_INDEX_LIMITS, existingMemoryDir, parseMemoryFrontmatter, readBotMemory, searchMemories, stripFrontmatter } from '../memory-view.js';
 
 export { memoryDirCandidates, parseMemoryIndex, type MemoryIndexEntry } from '../memory-view.js';
 import { getCodexModelCatalog } from '../../engines/codex/model-catalog.js';
@@ -501,7 +502,7 @@ export async function handleAdminRoutes(
       for (const b of cfg.feishuBots || []) {
         if (!b.defaultWorkingDirectory) continue;
         const wd = expandUserPath(b.defaultWorkingDirectory);
-        const memDir = memoryDirCandidates(wd).find((d) => fs.existsSync(d)) ?? null;
+        const memDir = existingMemoryDir(wd) ?? null;
         bots.push({ name: b.name, workdir: wd, ...readBotMemory(memDir) });
       }
     } catch { /* bots.json unreadable — empty overview */ }
@@ -519,7 +520,7 @@ export async function handleAdminRoutes(
         if (!b.defaultWorkingDirectory) continue;
         const wd = expandUserPath(b.defaultWorkingDirectory);
         bots.push({ name: b.name, workdir: physicalCwd(wd) });
-        const memDir = memoryDirCandidates(wd).find((d) => fs.existsSync(d));
+        const memDir = existingMemoryDir(wd);
         if (memDir) dirs.push({ bot: b.name, memDir });
       }
     } catch { /* bots.json unreadable — no attribution possible */ }
@@ -537,7 +538,7 @@ export async function handleAdminRoutes(
       const cfg = botsConfigPath ? readBotsConfig(botsConfigPath) : { feishuBots: [] };
       for (const b of cfg.feishuBots || []) {
         if (!b.defaultWorkingDirectory || (onlyBot && b.name !== onlyBot)) continue;
-        const memDir = memoryDirCandidates(expandUserPath(b.defaultWorkingDirectory)).find((d) => fs.existsSync(d));
+        const memDir = existingMemoryDir(expandUserPath(b.defaultWorkingDirectory));
         if (memDir) dirs.push({ bot: b.name, memDir });
       }
     } catch { /* bots.json unreadable — no hits */ }
@@ -552,7 +553,7 @@ export async function handleAdminRoutes(
     if (!file || !file.endsWith('.md')) { jsonResponse(res, 400, { error: 'bad file name' }); return true; }
     const wd = resolveBotWorkdir(botsConfigPath, q.get('bot') || '');
     if (!wd) { jsonResponse(res, 404, { error: 'bot not found' }); return true; }
-    const memDir = memoryDirCandidates(wd).find((d) => fs.existsSync(d));
+    const memDir = existingMemoryDir(wd);
     if (!memDir) { jsonResponse(res, 404, { error: 'no memory dir' }); return true; }
     try {
       const p = path.join(memDir, file);
@@ -587,7 +588,7 @@ export async function handleAdminRoutes(
     const tracker = skillUsageTracker();
     tracker.snapshot(physical); // kicks a background rescan when stale
     const memory = cfgBots.map((b) => {
-      const v = readBotMemory(memoryDirCandidates(b.workdir).find((d) => fs.existsSync(d)) ?? null);
+      const v = readBotMemory(existingMemoryDir(b.workdir) ?? null);
       return {
         bot: b.name,
         files: v.files,
@@ -660,7 +661,7 @@ export async function handleAdminRoutes(
     );
 
     const memoryIndex = cfgBots.map((b) => {
-      const v = readBotMemory(memoryDirCandidates(b.workdir).find((d) => fs.existsSync(d)) ?? null);
+      const v = readBotMemory(existingMemoryDir(b.workdir) ?? null);
       return { bot: b.name, ratio: Math.max(v.index.lines / MEMORY_INDEX_LIMITS.lines, v.index.chars / MEMORY_INDEX_LIMITS.chars) };
     });
 
@@ -1168,6 +1169,11 @@ function memoryRecallTracker(): MemoryRecallTracker {
     recallTracker = new MemoryRecallTracker(
       path.join(dir, 'memory-recall-cache.json'),
       path.join(os.homedir(), '.claude', 'projects'),
+      60_000,
+      {
+        codexRoot: path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
+        brokerRoot: path.join(dir, CODEX_MEMORY_RECALL_DIR),
+      },
     );
   }
   return recallTracker;

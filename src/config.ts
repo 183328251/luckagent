@@ -1,3 +1,4 @@
+import { memoryDirCandidates } from './api/memory-view.js';
 import { normalizeLeadTeam, type LeadTeamConfig } from './agent-teams/lead-mode.js';
 import * as dotenv from 'dotenv';
 import * as fs from 'node:fs';
@@ -67,6 +68,8 @@ export interface CodexBotConfig {
   executable?: string;
   model?: string;
   reasoningEffort?: CodexReasoningEffort;
+  /** Enable the bot's private project-memory tools and automatic index loading. */
+  projectMemory?: boolean;
   /** Extra directories this bot may write while keeping the workspace-write sandbox. */
   writableRoots?: string[];
 }
@@ -74,6 +77,10 @@ export interface CodexBotConfig {
 /** Shared config fields used by MessageBridge and Executors (platform-agnostic). */
 export interface BotConfigBase {
   name: string;
+  /** Runtime-only validation shared by Codex executors when any bot opts in. */
+  codexMemory?: { isolated: boolean; enabled: boolean };
+  /** Apply the global project-memory policy to the Antigravity runtime. */
+  antigravityMemory?: boolean;
   reimbursementPrint?: import('./modules/reimbursement-print/types.js').ReimbursementPrintConfig;
   description?: string;
   specialties?: string[];
@@ -458,6 +465,8 @@ export interface PeerJsonEntry {
 export interface BotsJsonNewFormat {
   modelConnections?: ModelConnection[];
   defaultModelConnection?: string;
+  /** Use private project memory whenever a bot runs on Codex or Antigravity. */
+  codexProjectMemory?: boolean;
   feishuBots?: FeishuBotJsonEntry[];
   peers?: PeerJsonEntry[];
   agentTeams?: AgentTeamConfig[];
@@ -469,6 +478,7 @@ export function loadAppConfig(): AppConfig {
   let feishuBots: BotConfig[] = [];
   let agentTeams: AgentTeamConfig[] = [];
   let parsedConfig: unknown;
+  let codexProjectMemory: boolean | undefined;
 
   if (botsConfigPath) {
     const resolved = path.resolve(botsConfigPath);
@@ -482,6 +492,7 @@ export function loadAppConfig(): AppConfig {
     } else if (parsed && typeof parsed === 'object') {
       // New format: { feishuBots: [...] }
       const cfg = parsed as BotsJsonNewFormat;
+      if (typeof cfg.codexProjectMemory === 'boolean') codexProjectMemory = cfg.codexProjectMemory;
       if (cfg.feishuBots) {
         feishuBots = cfg.feishuBots.map(entry => applyModelConnection(feishuBotFromJson(entry), entry, cfg));
       }
@@ -495,6 +506,30 @@ export function loadAppConfig(): AppConfig {
     // Single-bot mode from environment variables
     if (process.env.FEISHU_APP_ID) {
       feishuBots = [feishuBotFromEnv()];
+    }
+  }
+  const memoryRequested = feishuBots.map(bot => codexProjectMemory ?? bot.codex?.projectMemory);
+  // Once a bot enables memory, other Codex runtimes on this bridge also deny direct
+  // filesystem access to the private memory roots. Only a uniquely owned project
+  // can expose its memory through the broker.
+  if (memoryRequested.some(requested => requested === true)) {
+    if (!process.env.API_SECRET) {
+      console.warn('[config] Project memory is disabled until the bridge API is authenticated.');
+    } else {
+      const owners = new Map<string, number>();
+      const directories = feishuBots.map(bot => memoryDirCandidates(bot.claude.defaultWorkingDirectory));
+      for (const dirs of directories) {
+        for (const dir of dirs) owners.set(dir, (owners.get(dir) ?? 0) + 1);
+      }
+      for (const [index, bot] of feishuBots.entries()) {
+        const unique = directories[index].every(dir => owners.get(dir) === 1);
+        const requested = memoryRequested[index] === true;
+        bot.codexMemory = { isolated: true, enabled: unique && requested };
+        bot.antigravityMemory = codexProjectMemory === true;
+        if (!unique && requested) {
+          console.warn(`[config] Project memory disabled for bot ${bot.name}: the workdir maps to a shared memory directory.`);
+        }
+      }
     }
   }
   // First-run friendliness: an empty bot list is tolerated so the bridge (and

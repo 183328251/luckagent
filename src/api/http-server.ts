@@ -1,3 +1,4 @@
+import { bridgeAgentToken, isBridgeAgentRoute } from '../utils/bridge-agent-auth.js';
 import * as http from 'node:http';
 import { createAdminRuntimeState } from './admin-runtime-state.js';
 import * as fs from 'node:fs';
@@ -160,6 +161,7 @@ export function startApiServer(options: ApiServerOptions): http.Server {
   // Configurable via LUCKAGENT_RATE_LIMIT_MAX / LUCKAGENT_RATE_LIMIT_AUTH_FAILS,
   // disabled via LUCKAGENT_RATE_LIMIT_DISABLED=1.
   const rateLimiter = rateLimiterFromEnv();
+  const agentToken = secret ? bridgeAgentToken(secret) : undefined;
   rateLimiter.startSweep();
 
   // Build route context (shared across all route handlers)
@@ -281,7 +283,12 @@ export function startApiServer(options: ApiServerOptions): http.Server {
       // Timing-safe comparison so the secret can't be recovered byte-by-byte.
       // (Query-string tokens are deliberately NOT accepted — URLs end up in
       // logs and proxies; the Authorization header is the only channel.)
-      const localOk = timingSafeStrEqual(bearer, secret);
+      const agentOk = timingSafeStrEqual(bearer, agentToken);
+      if (agentOk && !isBridgeAgentRoute(method, url)) {
+        jsonResponse(res, 403, { error: 'Agent credentials cannot access this bridge endpoint' });
+        return;
+      }
+      const localOk = agentOk || timingSafeStrEqual(bearer, secret);
 
       const rejectUnauthorized = () => {
         // Count this as a failed auth attempt; trips the per-IP lockout once the

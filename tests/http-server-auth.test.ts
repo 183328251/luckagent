@@ -1,3 +1,4 @@
+import { bridgeAgentToken } from '../src/utils/bridge-agent-auth.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -50,6 +51,15 @@ describe('bridge HTTP auth gate', () => {
     expect((await get('/api/status', 'wrong')).status).toBe(401);
     expect((await get('/api/status', SECRET)).status).toBe(200);
     expect((await get('/admin/api/overview')).status).toBe(401);
+  });
+
+  it('allows scoped bot commands while denying the private memory and session APIs', async () => {
+    const token = bridgeAgentToken(SECRET);
+    expect((await get('/api/status', token)).status).toBe(200);
+    expect((await get('/api/schedule', token)).status).toBe(200);
+    expect((await get('/admin/api/memory/overview', token)).status).toBe(403);
+    expect((await get('/api/sessions', token)).status).toBe(403);
+    expect((await get('/admin/api/memory/overview', SECRET)).status).toBe(200);
   });
 
   it('a local client with a stale secret locks only itself out', async () => {

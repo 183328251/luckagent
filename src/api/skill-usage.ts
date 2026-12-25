@@ -430,57 +430,65 @@ function botForSkillUse(use: SkillUse, bots: Array<{ name: string; workdir: stri
   return use.botName ? bots.find(b => b.name === use.botName)?.name ?? null : botForCwd(use.cwd, bots);
 }
 
-const CODEX_COLLECTOR: LineCollector<SkillUse> = {
-  markers: ['"turn_context"', '"task_started"', '"task_complete"', '"user_message"', '"custom_tool_call"', '"function_call"'].map(m => Buffer.from(m)),
-  native(line, state, uses) {
-    // Inspect the record envelope before parsing. Tool results and prompts can carry large attachments.
-    const kind = line.slice(0, 128).match(/"type"\s*:\s*"(turn_context|event_msg|response_item)"/)?.[1];
-    if (!kind) return;
-    if (kind === 'event_msg' && !/"type"\s*:\s*"(task_started|task_complete|user_message)"/.test(line.slice(0, 256))) return;
-    if (kind === 'response_item' && !/"type"\s*:\s*"(custom_tool_call|function_call)"/.test(line.slice(0, 256))) return;
-    let row;
-    try { row = JSON.parse(line); } catch { return; }
-    const payload = row.payload;
-    if (!payload) return;
-    if (kind === 'turn_context' || (kind === 'event_msg' && payload.type === 'task_started')) {
-      if (typeof payload.turn_id === 'string' && payload.turn_id !== state.promptId) {
-        state.promptId = payload.turn_id;
-        state.turnCwd = undefined;
+/** Turn and tool-call normalization shared by native transcript statistics. */
+export function codexToolCollector<U>(
+  collect: (call: { name: string; input: unknown; cwd: string; ts: number; turn: string; sessionId: string }, uses: Record<string, U>) => void,
+): LineCollector<U> {
+  return {
+    markers: ['"turn_context"', '"task_started"', '"task_complete"', '"user_message"', '"custom_tool_call"', '"function_call"'].map(m => Buffer.from(m)),
+    native(line, state, uses) {
+      // Inspect the record envelope before parsing. Tool results and prompts can carry large attachments.
+      const kind = line.slice(0, 128).match(/"type"\s*:\s*"(turn_context|event_msg|response_item)"/)?.[1];
+      if (!kind) return;
+      if (kind === 'event_msg' && !/"type"\s*:\s*"(task_started|task_complete|user_message)"/.test(line.slice(0, 256))) return;
+      if (kind === 'response_item' && !/"type"\s*:\s*"(custom_tool_call|function_call)"/.test(line.slice(0, 256))) return;
+      let row;
+      try { row = JSON.parse(line); } catch { return; }
+      const payload = row.payload;
+      if (!payload) return;
+      if (kind === 'turn_context' || (kind === 'event_msg' && payload.type === 'task_started')) {
+        if (typeof payload.turn_id === 'string' && payload.turn_id !== state.promptId) {
+          state.promptId = payload.turn_id;
+          state.turnCwd = undefined;
+        }
+        if (typeof payload.cwd === 'string') state.turnCwd = payload.cwd;
+        return;
       }
-      if (typeof payload.cwd === 'string') state.turnCwd = payload.cwd;
-      return;
-    }
-    if (kind === 'event_msg') {
-      if (payload.type === 'task_complete') {
-        state.promptId = null;
-        state.turnCwd = undefined;
-      } else if (payload.type === 'user_message' && !state.promptId) {
-        state.promptId = `${state.sessionId}:${row.timestamp ?? ''}`;
+      if (kind === 'event_msg') {
+        if (payload.type === 'task_complete') {
+          state.promptId = null;
+          state.turnCwd = undefined;
+        } else if (payload.type === 'user_message' && !state.promptId) {
+          state.promptId = `${state.sessionId}:${row.timestamp ?? ''}`;
+        }
+        return;
       }
-      return;
-    }
-    if (payload.type !== 'custom_tool_call' && payload.type !== 'function_call') return;
-    const cwd = state.turnCwd || state.cwd;
-    const ts = Date.parse(row.timestamp);
-    const turn = state.promptId || payload.call_id;
-    if (!cwd || !turn || !Number.isFinite(ts)) return;
-    const input = payload.type === 'custom_tool_call' ? payload.input : payload.arguments;
-    let parameters = input;
-    if (typeof input === 'string') {
-      try { parameters = JSON.parse(input); } catch { /* raw shell input */ }
-    }
-    for (const { skill, viaTool } of skillsInToolUse({ type: 'tool_use', name: payload.name, input: parameters })) {
-      // A copied history can repeat a turn ID. Prefer the first occurrence and keep explicit invocations.
-      const key = `codex:${turn}|${skill}`;
-      const prev = uses[key];
-      const sessionId = `codex:${state.sessionId}`;
-      uses[key] = {
-        skill, cwd: prev && prev.ts <= ts ? prev.cwd : cwd, sessionId: prev && prev.ts <= ts ? prev.sessionId : sessionId,
-        ts: Math.min(ts, prev?.ts ?? ts), viaTool: viaTool || !!prev?.viaTool,
-      };
-    }
-  },
-};
+      if (typeof payload.name !== 'string' || (payload.type !== 'custom_tool_call' && payload.type !== 'function_call')) return;
+      const cwd = state.turnCwd || state.cwd;
+      const ts = Date.parse(row.timestamp);
+      const turn = state.promptId || payload.call_id;
+      if (!cwd || !turn || !Number.isFinite(ts)) return;
+      const input = payload.type === 'custom_tool_call' ? payload.input : payload.arguments;
+      let parameters = input;
+      if (typeof input === 'string') {
+        try { parameters = JSON.parse(input); } catch { /* raw shell input */ }
+      }
+      collect({ name: payload.name, input: parameters, cwd, ts, turn, sessionId: `codex:${state.sessionId}` }, uses);
+    },
+  };
+}
+
+const CODEX_COLLECTOR = codexToolCollector<SkillUse>(({ name, input, cwd, ts, turn, sessionId }, uses) => {
+  for (const { skill, viaTool } of skillsInToolUse({ type: 'tool_use', name, input })) {
+    // A copied history can repeat a turn ID. Prefer the first occurrence and keep explicit invocations.
+    const key = `codex:${turn}|${skill}`;
+    const prev = uses[key];
+    uses[key] = {
+      skill, cwd: prev && prev.ts <= ts ? prev.cwd : cwd, sessionId: prev && prev.ts <= ts ? prev.sessionId : sessionId,
+      ts: Math.min(ts, prev?.ts ?? ts), viaTool: viaTool || !!prev?.viaTool,
+    };
+  }
+});
 
 const ANTIGRAVITY_COLLECTOR: LineCollector<SkillUse> = {
   markers: [Buffer.from('"antigravity-skill-use"')],

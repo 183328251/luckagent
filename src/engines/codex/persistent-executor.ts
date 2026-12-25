@@ -11,6 +11,8 @@ import type { ExecutionHandle, ExecutorOptions, SDKMessage } from '../claude/exe
 import { CodexAppServerClient, type RpcNotification, type RpcRequest } from './app-server-client.js';
 import { buildCodexPrompt, codexWritableRoots } from './executor.js';
 import { sharedClaudeInstructions } from './instructions.js';
+import { CODEX_MEMORY_PROFILE, CODEX_MEMORY_SERVER, projectMemoryPrompt, recordProjectMemoryRecall } from './project-memory.js';
+import { physicalCwd } from '../claude/session-lister.js';
 import { withCodexSessionStats } from './session-stats.js';
 
 interface ActiveTurn {
@@ -91,7 +93,7 @@ export class PersistentCodexExecutor extends EventEmitter {
     client?: CodexAppServerClient,
   ) {
     super();
-    this.client = client ?? new CodexAppServerClient(logger, config.codex?.executable);
+    this.client = client ?? new CodexAppServerClient(logger, config.codex?.executable, config);
     this.client.on('notification', (n: RpcNotification) => this.onNotification(n));
     this.client.on('request', (r: RpcRequest) => this.onRequest(r));
     this.client.on('disconnected', (err: Error) => this.disconnected(err));
@@ -137,16 +139,23 @@ export class PersistentCodexExecutor extends EventEmitter {
     const defaultModel = await this.resolveDefaultModel();
     if (options.outputsDir) fs.mkdirSync(options.outputsDir, { recursive: true });
     const writableRoots = codexWritableRoots(this.config.codex ?? {}, options.cwd);
+    const isolatedMemory = this.config.codexMemory?.isolated;
+    this.requireMemoryWorkdir(options.cwd);
+    const developerInstructions = [sharedClaudeInstructions(options.cwd), projectMemoryPrompt(this.config, options.cwd)]
+      .filter(Boolean).join('\n\n');
     const overrides = {
       cwd: options.cwd,
       model: options.model || defaultModel || null,
       modelProvider: 'openai',
       approvalPolicy: 'never',
-      sandbox: 'workspace-write',
+      ...(isolatedMemory ? {
+        permissions: CODEX_MEMORY_PROFILE,
+        runtimeWorkspaceRoots: this.runtimeRoots(options),
+      } : { sandbox: 'workspace-write' }),
       // Apply to thread start/resume as well as turns so native goal continuations
       // inherit this bot's directory grants.
-      ...(writableRoots.length ? { config: { 'sandbox_workspace_write.writable_roots': writableRoots } } : {}),
-      developerInstructions: sharedClaudeInstructions(options.cwd),
+      ...(!isolatedMemory && writableRoots.length ? { config: { 'sandbox_workspace_write.writable_roots': writableRoots } } : {}),
+      developerInstructions,
     };
     // Install the listener scope before resuming: native goals can emit events during resume.
     const scope: Scope = {
@@ -164,6 +173,9 @@ export class PersistentCodexExecutor extends EventEmitter {
         ...overrides,
         ...(options.sessionId ? { threadId: options.sessionId } : {}),
       });
+      if (isolatedMemory && response.activePermissionProfile?.id !== CODEX_MEMORY_PROFILE) {
+        throw new Error('Codex did not activate the private memory sandbox');
+      }
     } catch (error) {
       if (options.sessionId) this.scopes.delete(options.sessionId);
       throw error;
@@ -173,6 +185,17 @@ export class PersistentCodexExecutor extends EventEmitter {
     scope.stats.model = scope.model;
     this.scopes.set(scope.id, scope);
     return scope;
+  }
+
+  private runtimeRoots(options: ExecutorOptions): string[] {
+    return [...new Set([options.cwd, ...(options.outputsDir ? [options.outputsDir] : []),
+      ...codexWritableRoots(this.config.codex ?? {}, options.cwd)])].map(root => path.resolve(root));
+  }
+
+  private requireMemoryWorkdir(cwd: string): void {
+    if (this.config.codexMemory?.enabled && physicalCwd(cwd) !== physicalCwd(this.config.claude.defaultWorkingDirectory)) {
+      throw new Error('The private project-memory tools require the configured bot working directory');
+    }
   }
 
   private resolveDefaultModel(): Promise<string | undefined> {
@@ -232,6 +255,7 @@ export class PersistentCodexExecutor extends EventEmitter {
       void (async () => {
         if (options.maxTurns !== undefined || options.allowedTools !== undefined)
           throw new Error('Codex 暂不支持 allowedTools / maxTurns 限制；此受限任务请使用 Claude。');
+        this.requireMemoryWorkdir(options.cwd);
         scope = await this.ensureThread(options);
         if (active.complete) return;
         const drainDeadline = Date.now() + 8000;
@@ -281,11 +305,9 @@ export class PersistentCodexExecutor extends EventEmitter {
             input,
             ...(model ? { model } : {}),
             ...(this.config.codex?.reasoningEffort ? { effort: this.config.codex.reasoningEffort } : {}),
-            sandboxPolicy: {
-              type: 'workspaceWrite',
-              networkAccess: true,
-              writableRoots: [...new Set([options.cwd, ...(options.outputsDir ? [options.outputsDir] : []), ...codexWritableRoots(this.config.codex ?? {}, options.cwd)])],
-            },
+            ...(this.config.codexMemory?.isolated
+              ? { permissions: CODEX_MEMORY_PROFILE, runtimeWorkspaceRoots: this.runtimeRoots(options) }
+              : { sandboxPolicy: { type: 'workspaceWrite', networkAccess: true, writableRoots: this.runtimeRoots(options) } }),
           });
           if (active.cancelled) {
             try {
@@ -390,6 +412,17 @@ export class PersistentCodexExecutor extends EventEmitter {
     } else if (method === 'item/started' || method === 'item/completed') {
       const item = p.item;
       const completed = method === 'item/completed';
+      if (completed && this.config.codexMemory?.enabled && item.type === 'mcpToolCall' &&
+          item.server === CODEX_MEMORY_SERVER && item.tool === 'read_note' && item.status === 'completed' &&
+          !item.error && typeof item.arguments?.file === 'string' &&
+          item.result?.structuredContent?.recalledFile === item.arguments.file) {
+        const turnId = p.turnId ?? scope.turnId;
+        if (typeof turnId === 'string') {
+          try {
+            recordProjectMemoryRecall(this.config.claude.defaultWorkingDirectory, scope.id, turnId, item.arguments.file);
+          } catch (err) { this.logger.warn({ err }, 'Cannot record Codex memory recall'); }
+        }
+      }
       if (item.type === 'agentMessage' && completed) {
         scope.text = item.text;
         if (!scope.deltaItems.has(item.id))
@@ -764,7 +797,10 @@ export class PersistentCodexExecutor extends EventEmitter {
     if (this.shuttingDown || this.jobs.get(job.id)?.status === 'stopped' || this.jobHandles.has(job.id)) return;
     try {
       if (!job.threadId && job.parentThreadId) {
-        const fork = await this.client.call('thread/fork', { threadId: job.parentThreadId });
+        const fork = await this.client.call('thread/fork', {
+          threadId: job.parentThreadId,
+          ...(this.config.codexMemory?.isolated ? { permissions: CODEX_MEMORY_PROFILE } : {}),
+        });
         job.threadId = fork.thread.id;
         this.save();
         await this.client.call('thread/goal/clear', { threadId: job.threadId, origin: 'user' });

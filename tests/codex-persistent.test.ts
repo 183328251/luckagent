@@ -4,6 +4,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PersistentCodexExecutor } from '../src/engines/codex/persistent-executor.js';
+import { CODEX_MEMORY_PROFILE, CODEX_MEMORY_RECALL_DIR, CODEX_MEMORY_SERVER, ProjectMemory } from '../src/engines/codex/project-memory.js';
 import { sharedClaudeInstructions } from '../src/engines/codex/instructions.js';
 const log = { info() {}, warn() {}, error() {}, debug() {} } as any;
 const sid = '11111111-2222-3333-4444-555555555555';
@@ -18,6 +19,7 @@ class Client extends EventEmitter {
       return {
         thread: { id: method === 'thread/fork' ? 'fork-thread' : (params.threadId ?? sid) },
         model: 'actual-model',
+        ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}),
       };
     if (method === 'turn/start') {
       this.notify('turn/started', { threadId: params.threadId, turn: { id: 'turn-1' } });
@@ -79,6 +81,38 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 describe('persistent Codex runtime', () => {
+  it('loads its own index, keeps the private permissions for the turn and logs successful broker reads', async () => {
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
+    const memory = new ProjectMemory(root, root);
+    memory.save({ file: 'rule.md', title: 'Fixture rule', description: 'Per-project note', type: 'project', body: 'Synthetic' });
+    runtime = new PersistentCodexExecutor({
+      name: 'test', codex: {}, codexMemory: { enabled: true, isolated: true }, claude: { defaultWorkingDirectory: root },
+    } as any, log, client as any);
+
+    const output = collect(runtime.startExecution(options('hello', sid)));
+    await vi.waitFor(() => expect(client.calls.some(c => c.method === 'turn/start')).toBe(true));
+    const resume = client.calls.find(c => c.method === 'thread/resume')!.params;
+    const turn = client.calls.find(c => c.method === 'turn/start')!.params;
+    expect(resume.permissions).toBe(CODEX_MEMORY_PROFILE);
+    expect(resume.developerInstructions).toContain('Fixture rule');
+    expect(resume.developerInstructions).not.toContain('Synthetic');
+    expect(turn).toMatchObject({ permissions: CODEX_MEMORY_PROFILE, runtimeWorkspaceRoots: [root, path.join(root, 'outputs')] });
+    expect(turn.sandboxPolicy).toBeUndefined();
+
+    for (const [file, result] of [['missing.md', null], ['rule.md', { structuredContent: { recalledFile: 'rule.md' } }]] as const) {
+      client.notify('item/completed', {
+        threadId: sid, turnId: 'turn-1', item: { type: 'mcpToolCall', id: file, server: CODEX_MEMORY_SERVER,
+          tool: 'read_note', status: 'completed', arguments: { file }, result },
+      });
+    }
+    done();
+    await output;
+    const journal = path.join(root, CODEX_MEMORY_RECALL_DIR);
+    const entries = fs.readFileSync(path.join(journal, fs.readdirSync(journal)[0]), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ sessionId: sid, turnId: 'turn-1', file: 'rule.md' });
+  });
+
   it('detaches only finished threads at rollover and protects a paused goal', async () => {
     expect(runtime.detachForRollover('chat', sid)).toBe(true);
     expect(client.calls).toHaveLength(0);

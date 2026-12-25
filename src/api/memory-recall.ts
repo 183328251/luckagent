@@ -20,6 +20,7 @@
 
 import * as path from 'node:path';
 import {
+  codexToolCollector,
   coverageByBot,
   TranscriptScanStore,
   type LineCollector,
@@ -130,6 +131,34 @@ const RECALL_COLLECTOR: LineCollector<MemoryRecall> = {
   collect: collectRecallLine,
 };
 
+
+const CODEX_RECALL_COLLECTOR = codexToolCollector<MemoryRecall>(({ name, input, ts, turn, sessionId }, uses) => {
+  if (name !== 'exec_command' && name !== 'shell_command' && name !== 'shell') return;
+  const command = typeof input === 'string' ? input : (input as { command?: string } | null)?.command;
+  if (typeof command !== 'string') return;
+  for (const { project, file } of memoryReadsInCommand(command)) {
+    const key = `codex:${turn}|${project}/${file}`;
+    uses[key] ||= { project, file, sessionId, ts };
+  }
+});
+
+const CODEX_BROKER_COLLECTOR: LineCollector<MemoryRecall> = {
+  markers: [Buffer.from('"codex-memory-recall"')],
+  native(line, _state, uses) {
+    if (!line.includes('"codex-memory-recall"')) return;
+    let row;
+    try { row = JSON.parse(line); } catch { return; }
+    const ts = Date.parse(row.timestamp);
+    if (row.type !== 'codex-memory-recall' || !Number.isFinite(ts) ||
+        typeof row.turnId !== 'string' || typeof row.sessionId !== 'string' ||
+        typeof row.project !== 'string' || typeof row.file !== 'string') return;
+    const engine = row.engine === 'antigravity' ? 'antigravity' : 'codex';
+    const key = `${engine}:${row.turnId}|${row.project}/${row.file}`;
+    const prev = uses[key];
+    if (!prev || ts < prev.ts) uses[key] = { project: row.project, file: row.file, sessionId: `${engine}:${row.sessionId}`, ts };
+  },
+};
+
 /** Aggregate recalls into per-bot, per-file stats, by which bot owns the memory dir. Exported for tests. */
 export function aggregateRecalls(
   uses: Iterable<MemoryRecall>,
@@ -162,24 +191,38 @@ export function aggregateRecalls(
 }
 
 export class MemoryRecallTracker {
-  private readonly store: TranscriptScanStore<MemoryRecall>;
+  private readonly stores: TranscriptScanStore<MemoryRecall>[];
 
-  constructor(cachePath: string, projectsRoot: string, minIntervalMs = 60_000) {
-    this.store = new TranscriptScanStore(cachePath, projectsRoot, 1, RECALL_COLLECTOR, minIntervalMs);
+  constructor(cachePath: string, projectsRoot: string, minIntervalMs = 60_000, native?: { codexRoot: string; brokerRoot: string }) {
+    this.stores = [new TranscriptScanStore(cachePath, projectsRoot, 1, RECALL_COLLECTOR, minIntervalMs)];
+    if (native) {
+      const dir = path.dirname(cachePath);
+      this.stores.push(
+        new TranscriptScanStore(path.join(dir, 'memory-recall-codex-cache.json'), native.codexRoot, 1, CODEX_RECALL_COLLECTOR, minIntervalMs),
+        new TranscriptScanStore(path.join(dir, 'memory-recall-codex-broker-cache.json'), native.brokerRoot, 1, CODEX_BROKER_COLLECTOR, minIntervalMs),
+      );
+    }
   }
 
-  refresh(): Promise<void> {
-    return this.store.refresh();
+  async refresh(): Promise<void> {
+    await Promise.all(this.stores.map(store => store.refresh()));
   }
 
   /** `bots` (physical workdirs) bound coverage; `dirs` map memory dirs to their owning bot. */
   snapshot(bots: Array<{ name: string; workdir: string }>, dirs: Array<{ bot: string; memDir: string }>): MemoryRecallSnapshot {
-    const { cache, scanning, lastScanAt } = this.store.current();
+    const states = this.stores.map(store => store.current());
+    const merged = new Map<string, MemoryRecall>();
+    for (const { cache } of states) {
+      for (const [key, item] of Object.entries(cache.uses)) {
+        const prev = merged.get(key);
+        if (!prev || item.ts < prev.ts) merged.set(key, item);
+      }
+    }
     return {
-      scanning,
-      lastScanAt,
-      coverage: coverageByBot(Object.values(cache.files), bots),
-      recall: aggregateRecalls(Object.values(cache.uses), dirs),
+      scanning: states.some(state => state.scanning),
+      lastScanAt: states.flatMap(state => state.lastScanAt ? [state.lastScanAt] : []).sort().at(-1) ?? null,
+      coverage: coverageByBot(states.flatMap(({ cache }) => Object.values(cache.files)), bots),
+      recall: aggregateRecalls(merged.values(), dirs),
     };
   }
 }

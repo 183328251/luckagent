@@ -38,18 +38,23 @@ export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, deps: 
     setError(null);
     setFailCount(0);
     void tick();
-    const timer = setInterval(() => {
-      if (!document.hidden) void tick();
-    }, intervalMs);
     return () => {
-      clearInterval(timer);
       // Invalidate anything still in flight for these deps. Reading the ref's
       // CURRENT value at cleanup time is the point here (not a DOM ref).
       // eslint-disable-next-line react-hooks/exhaustive-deps
       seqRef.current++;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [intervalMs, ...deps]);
+  }, [tick, ...deps]);
+
+  useEffect(() => {
+    // Switching between normal and scan polling must retain the result that
+    // selected the interval. Clearing it here makes those intervals oscillate.
+    const timer = setInterval(() => {
+      if (!document.hidden) void tick();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs, tick]);
 
   return { data, error, failCount, refresh: tick };
 }

@@ -163,6 +163,11 @@ export class CodexExecutor {
       queue.finish();
       return emptyHandle();
     }
+    if (this.config.codexMemory?.isolated) {
+      queue.enqueue(errorResult('Private project memory requires the Codex App Server'));
+      queue.finish();
+      return emptyHandle();
+    }
     const child = spawn(resolveCodexPath(config.executable), buildCodexArgs(config, options), {
       cwd: options.cwd,
       env: buildCodexEnv(),
